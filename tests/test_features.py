@@ -282,8 +282,7 @@ def test_hinglish_models():
 
     # Downloader: right bytes → installed with a marker; wrong bytes → rejected, nothing left behind.
     import hashlib
-
-    import requests
+    import types
     payload = b"fake-model-weights"
     real = H.MODELS["swift"]
     H.MODELS["swift"] = H.HinglishModel(**{**real.__dict__, "model_sha256": hashlib.sha256(payload).hexdigest()})
@@ -296,8 +295,11 @@ def test_hinglish_models():
         def iter_content(self, chunk_size=1): yield self.body
 
     urls = []
-    orig_get = requests.get
-    requests.get = lambda url, **kw: (urls.append(url), Resp(payload))[1]
+    # Fake `requests` module (CI does not install it; no network either way).
+    fake = types.ModuleType("requests")
+    fake.get = lambda url, **kw: (urls.append(url), Resp(payload))[1]
+    orig_mod = sys.modules.get("requests")
+    sys.modules["requests"] = fake
     try:
         assert not H.is_downloaded("swift")
         assert H.download("swift")
@@ -308,7 +310,10 @@ def test_hinglish_models():
         assert not H.is_downloaded("apex") and not os.path.exists(H.model_dir("apex") + ".part")
         H.MODELS["apex"] = real_apex
     finally:
-        requests.get = orig_get
+        if orig_mod is None:
+            sys.modules.pop("requests", None)
+        else:
+            sys.modules["requests"] = orig_mod
         H.MODELS["swift"] = real
     print("test_hinglish_models: PASS")
 
