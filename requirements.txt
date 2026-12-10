@@ -14,6 +14,7 @@ indic-transliteration>=2.3.0
 pyperclip>=1.8.2
 psutil>=5.9.0
 pywin32>=305; sys_platform == "win32"
+PyAudioWPatch>=0.2.12; sys_platform == "win32"   # WASAPI loopback for Meetings
 
 # Build-only (move to requirements-dev.txt if you split them)
 pyinstaller>=6.0.0

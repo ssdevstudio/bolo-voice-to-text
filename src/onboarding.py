@@ -39,9 +39,10 @@ class OnboardingWizard(ctk.CTkToplevel):
         self.audio_engine = audio_engine
         self._volume_anim_running = False
         self._chosen_lang = config.DEFAULT_LANGUAGE
+        self._chosen_engine = "whisper"   # private, on-device by default
 
         self.title(f"Welcome to {config.APP_NAME}")
-        self.geometry("560x440")
+        self.geometry("600x470")
         self.resizable(False, False)
         self.configure(fg_color=BG)
         self.transient(parent)
@@ -55,6 +56,7 @@ class OnboardingWizard(ctk.CTkToplevel):
             self._build_welcome,
             self._build_mic,
             self._build_language,
+            self._build_engine,
             self._build_practice,
         ]
         self._page_idx = 0
@@ -130,6 +132,13 @@ class OnboardingWizard(ctk.CTkToplevel):
 
     def _finish(self) -> None:
         config.save_setting("ONBOARDING_COMPLETED", True)
+        if self._chosen_engine != config.TRANSCRIPTION_ENGINE:
+            config.save_setting("TRANSCRIPTION_ENGINE", self._chosen_engine)
+            try:
+                self.parent.on_settings_change("engine", self._chosen_engine)
+                self.parent.update_engine_info()
+            except Exception:
+                pass
         if self._chosen_lang and self._chosen_lang != config.DEFAULT_LANGUAGE:
             config.save_setting("DEFAULT_LANGUAGE", self._chosen_lang)
             # Notify main app so audio engine / tray update
@@ -258,7 +267,42 @@ class OnboardingWizard(ctk.CTkToplevel):
     def _on_lang_pick(self, label: str) -> None:
         self._chosen_lang = config.SUPPORTED_LANGUAGES.get(label, self._chosen_lang)
 
-    # ── Page 4: Practice ──────────────────────────────────────────────────
+    # ── Page 4: Where speech recognition runs ─────────────────────────────
+    def _build_engine(self) -> None:
+        f = ctk.CTkFrame(self._page_container, fg_color=BG)
+        f.pack(fill="both", expand=True, padx=40, pady=(34, 16))
+        ctk.CTkLabel(f, text="Where should Bolo listen?", font=_f(22, "bold"), text_color=TXT).pack(anchor="w")
+        ctk.CTkLabel(f, text="You can change this later in Settings → Speech.",
+                     font=_f(12), text_color=MUT).pack(anchor="w", pady=(2, 16))
+        hinglish = self._chosen_lang == "xx-HI"
+        local_note = ("Best for Hinglish: a Hinglish-trained model (~800 MB, downloads in the background "
+                      "on first start)." if hinglish else
+                      "Downloads a Whisper speech model in the background on first use.")
+        options = (
+            ("whisper", "On this PC  ·  recommended", "Private and works offline. " + local_note),
+            ("google", "Google Speech  ·  online", "No download, but your audio is sent to Google."),
+        )
+        self._engine_cards = {}
+        for key, title, sub in options:
+            card = ctk.CTkFrame(f, fg_color=CRD, corner_radius=12, border_width=2, border_color=BDR,
+                                cursor="hand2")
+            card.pack(fill="x", pady=5)
+            t = ctk.CTkLabel(card, text=title, font=_f(14, "bold"), text_color=TXT, anchor="w")
+            t.pack(anchor="w", padx=16, pady=(12, 0))
+            d = ctk.CTkLabel(card, text=sub, font=_f(11), text_color=MUT, anchor="w",
+                             wraplength=470, justify="left")
+            d.pack(anchor="w", padx=16, pady=(2, 12))
+            for w in (card, t, d):
+                w.bind("<Button-1>", lambda _e, k=key: self._pick_engine(k))
+            self._engine_cards[key] = card
+        self._pick_engine(self._chosen_engine)
+
+    def _pick_engine(self, key: str) -> None:
+        self._chosen_engine = key
+        for k, card in self._engine_cards.items():
+            card.configure(border_color=ACC if k == key else BDR)
+
+    # ── Page 5: Practice ──────────────────────────────────────────────────
     def _build_practice(self) -> None:
         f = ctk.CTkFrame(self._page_container, fg_color=BG)
         f.pack(fill="both", expand=True, padx=40, pady=(40, 20))
@@ -267,8 +311,8 @@ class OnboardingWizard(ctk.CTkToplevel):
                      font=_f(22, "bold"), text_color=TXT).pack(anchor="w")
         ctk.CTkLabel(
             f,
-            text=(f"Hold {config.ACTIVATION_KEY.upper()}, say a short sentence,\n"
-                  f"then release. The text appears below."),
+            text=(f"Open Notepad (or any app), click where you want to type, hold "
+                  f"{config.ACTIVATION_KEY.upper()},\nsay a short sentence and release. Bolo types it for you."),
             font=_f(12), text_color=MUT, justify="left",
         ).pack(anchor="w", pady=(2, 16))
 
@@ -281,8 +325,9 @@ class OnboardingWizard(ctk.CTkToplevel):
         ctk.CTkLabel(card, text="\"Aaj ka mausam kaisa hai\"",
                      font=_f(14, "bold"), text_color=ACC, anchor="w").pack(anchor="w", padx=14, pady=(0, 10))
 
-        ctk.CTkLabel(f, text="When ready, click Finish below.",
-                     font=_f(11), text_color=MUT).pack(anchor="w", pady=(16, 0))
+        ctk.CTkLabel(f, text=("Tip: tap the key twice quickly for hands-free recording, Esc cancels. "
+                              "Ctrl+Alt+V pastes your last dictation again."),
+                     font=_f(11), text_color=MUT, wraplength=500, justify="left").pack(anchor="w", pady=(16, 0))
 
 
 def maybe_show(parent_gui: Any, audio_engine: Any) -> Optional[OnboardingWizard]:

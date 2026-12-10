@@ -37,6 +37,13 @@ history.json
 # Bolo runtime data
 /models/
 .bolo/
+/meetings/
+/annotations/
+api.json
+vocabulary.json
+replacements.json
+modes.ini
+update_check.json
 
 # Logs
 *.log

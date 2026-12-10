@@ -28,3 +28,12 @@ jobs:
 
       - name: Run config validation regression tests
         run: python tests/test_config_validation.py
+
+      - name: Run text replacement / vocabulary tests
+        run: python -X utf8 tests/test_text_output.py
+
+      - name: Run shortcut mode tests
+        run: python -X utf8 tests/test_shortcut_modes.py
+
+      - name: Run feature tests (modes, AI rewrite, meetings, MCP, API)
+        run: python -X utf8 tests/test_features.py
