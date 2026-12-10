@@ -24,6 +24,7 @@ from src.utils import setup_logging, purge_old_history
 from src import hinglish_models, history, modes
 from src.ai_rewrite import REWRITER
 from src.meetings import MeetingRecorder
+from src.overlay import RecordingOverlay
 from src.onboarding import maybe_show as maybe_show_onboarding
 
 # ─── Structured Logging Setup ───────────────────────────────────────────────
@@ -124,6 +125,8 @@ class BoloApp:
             print("[Main] Starting minimized to system tray")
         self.tray = TrayIcon(self.quit_app, self.set_language)
         self.tray.volume_provider = self.audio_engine
+        self.overlay = RecordingOverlay(self.gui, lambda: self.audio_engine.current_volume,
+                                        lambda: self.monitor.hands_free)
         self.tray.on_show_gui = self.gui.show_window
         self.tray.on_reconnect = self.audio_engine.reconnect_mic
         # Pass target_hwnd to stop_recording
@@ -246,16 +249,38 @@ class BoloApp:
         if not self.audio_engine.is_recording:
             # Mic failed to open — keep a toggled shortcut from thinking it's on.
             self.monitor.notify_recording_stopped()
+            self._schedule_gui(lambda: self.overlay.show(
+                "error", "Microphone not available — check Settings → Audio", hold_ms=3500))
             return
+        self._prewarm_ai_for(hwnd)
         if config.BEEP_ON_START:
             threading.Thread(target=self.injector.play_beep, args=(1000, 100), daemon=True).start()
         self._schedule_gui(lambda: self.gui.set_listening_state("listening"))
-        self._schedule_gui(lambda: self.tray.show_status("Listening...", "#e74c3c"))
+        self._schedule_gui(lambda: self.overlay.show("locked" if self.monitor.hands_free else "listening"))
         self._schedule_gui(lambda: self.tray.set_icon_state(recording=True))
         # Store hwnd for _process_and_inject thread (captured once, no race)
         self._pending_hwnd = hwnd
         if config.LIVE_PREVIEW and config.TRANSCRIPTION_ENGINE == 'whisper':
             threading.Thread(target=self._live_preview_loop, daemon=True).start()
+
+    def _prewarm_ai_for(self, hwnd: Optional[int]) -> None:
+        """Start loading the local LLM while the user is still talking, if this
+        app's Output Mode will use it (the model unloads after ~10 idle minutes)."""
+        if not config.AI_ENABLED:
+            return
+        now = time.time()
+        if now - getattr(self, "_ai_warmed_at", 0.0) < 300:
+            return
+
+        def run():
+            try:
+                exe, title = modes.app_for_window(hwnd)
+                if modes.mode_for(exe, title).ai:
+                    self._ai_warmed_at = now
+                    REWRITER.warm()
+            except Exception as e:
+                print(f"[AI] prewarm skipped: {e}")
+        threading.Thread(target=run, daemon=True).start()
 
     def _live_preview_loop(self) -> None:
         """Show the words so far while you speak (Hex writes while you talk)."""
@@ -264,8 +289,7 @@ class BoloApp:
             t0 = time.time()
             text = self.audio_engine.preview_snapshot()
             if text and self.audio_engine.is_recording:
-                tail = text if len(text) <= 70 else "…" + text[-69:]
-                self._schedule_gui(lambda t=tail: self.tray.show_status(t, "#e74c3c"))
+                self._schedule_gui(lambda t=text: self.overlay.set_text(t))
                 self._schedule_gui(lambda t=text: self.gui.set_live_text(t))
             time.sleep(max(0.4, 1.2 - (time.time() - t0)))
 
@@ -276,7 +300,7 @@ class BoloApp:
         self._pending_hwnd = None
         print(f"Recording stopped. Processing for window {hwnd}...")
         self._schedule_gui(lambda: self.gui.set_listening_state("processing"))
-        self._schedule_gui(lambda: self.tray.hide_status())
+        self._schedule_gui(lambda: self.overlay.show("processing"))
         self._schedule_gui(lambda: self.tray.set_icon_state(recording=False))
         t = threading.Thread(target=self._process_and_inject, args=(hwnd,))
         t.daemon = True
@@ -291,9 +315,8 @@ class BoloApp:
                 exe, _title = modes.app_for_window(hwnd)
                 mode = modes.mode_for(exe, _title)
                 if config.AI_ENABLED and mode.ai:
-                    self._schedule_gui(lambda: self.tray.show_status("Rewriting…", "#8b5cf6"))
+                    self._schedule_gui(lambda: self.overlay.show("rewriting"))
                 out = modes.process(raw, hwnd)
-                self._schedule_gui(lambda: self.tray.hide_status())
                 text = out.text
             else:
                 text = ""
@@ -305,6 +328,9 @@ class BoloApp:
                 engine = self.audio_engine.last_engine or config.TRANSCRIPTION_ENGINE
                 info = f"{out.mode} mode · {engine} · AI: {out.ai}"
                 self._schedule_gui(lambda i=info: self.gui.set_last_info(i))
+                n = len(text.split())
+                self._schedule_gui(lambda n=n: self.overlay.show(
+                    "done", f"{n} word{'s' if n != 1 else ''}", hold_ms=1200))
                 history.add_entry(text, self.audio_engine.last_raw_text or raw, self.current_language,
                                   app=out.app, engine=engine, mode=out.mode, steps=out.steps,
                                   seconds=self.audio_engine.last_audio_seconds)
@@ -313,12 +339,15 @@ class BoloApp:
                     self.injector.play_beep(1200, 100)
             else:
                 self._schedule_gui(lambda: self.tray.set_icon_state(recording=False))
+                self._schedule_gui(lambda: self.overlay.show("info", "No speech heard", hold_ms=1500))
         except Exception as e:
             # CRITICAL: Log full traceback for debugging
             print(f"[ERROR] Processing error: {e}")
             traceback.print_exc()
             self._schedule_gui(lambda: self.gui.set_listening_state("idle"))
             self._schedule_gui(lambda: self.tray.set_icon_state(recording=False))
+            self._schedule_gui(lambda: self.overlay.show("error", "Couldn't transcribe — see logs",
+                                                         hold_ms=3000))
 
     def cancel_recording(self, target_hwnd: Optional[int] = None) -> None:
         """Toggle-mode Esc: stop recording and discard the audio."""
@@ -329,7 +358,7 @@ class BoloApp:
         self._pending_hwnd = None
         self.audio_engine.cancel_recording()
         self._schedule_gui(lambda: self.gui.set_listening_state("idle"))
-        self._schedule_gui(lambda: self.tray.hide_status())
+        self._schedule_gui(lambda: self.overlay.show("info", "Cancelled", hold_ms=900))
         self._schedule_gui(lambda: self.tray.set_icon_state(recording=False))
         if config.BEEP_ON_END:
             self.injector.play_beep(600, 120)
@@ -396,8 +425,7 @@ class BoloApp:
                                   app="annotate", mode="Annotate", engine=config.TRANSCRIPTION_ENGINE)
                 msg = "Annotation saved" + (" · image copied" if copied else "")
                 print(f"[Annotate] {msg}: {path}")
-                self._schedule_gui(lambda: self.tray.show_status(msg, "#10b981"))
-                self._schedule_gui(lambda: self.gui.after(2500, self.tray.hide_status))
+                self._schedule_gui(lambda: self.overlay.show("info", msg, hold_ms=2500))
                 self._schedule_gui(self.gui.refresh_history_if_visible)
                 if config.BEEP_ON_END:
                     self.injector.play_beep(1200, 100)
@@ -677,6 +705,22 @@ class BoloApp:
                 pass
 
 
+def _show_crash_dialog(err: Exception) -> None:
+    """Plain-language error instead of a raw traceback window."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        logs = os.path.join(config._get_user_data_dir(), "logs")
+        msg = (f"Bolo ran into a problem and has to close.\n\n{type(err).__name__}: {err}\n\n"
+               f"The details are in the log file. Open the logs folder now?")
+        MB_YESNO, MB_ICONERROR, IDYES = 0x4, 0x10, 6
+        if ctypes.windll.user32.MessageBoxW(None, msg, "Bolo", MB_YESNO | MB_ICONERROR) == IDYES:
+            os.startfile(logs)
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     # ─── CLI Argument Parsing ──────────────────────────────────────────────
     parser = argparse.ArgumentParser(
@@ -715,11 +759,20 @@ Examples:
         purge_old_history(config.HISTORY_RETENTION_DAYS)
     except Exception as e:
         _logger.warning(f"History purge skipped: {e}")
+    # Keep "Run on Startup" pointing at this copy (it may have moved, e.g. from
+    # a portable folder into the installed location).
+    if getattr(sys, "frozen", False) and config.RUN_ON_STARTUP:
+        try:
+            from src.utils import set_run_on_startup
+            set_run_on_startup(config.APP_NAME, True)
+        except Exception as e:
+            _logger.warning(f"Startup entry refresh skipped: {e}")
     try:
         app = BoloApp()
         app.run()
     except Exception as e:
         _logger.critical(f"Unexpected crash: {e}", exc_info=True)
+        _show_crash_dialog(e)
     finally:
         _remove_lock()          # Exit pe lock hataao
         _logger.info(f"{config.APP_NAME} shutdown complete")

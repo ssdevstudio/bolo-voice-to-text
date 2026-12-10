@@ -37,6 +37,84 @@ def add_entry(final: str, raw: str, lang: str, app: str = "", engine: str = "",
         if len(hist) > config.MAX_HISTORY:
             hist = hist[-config.MAX_HISTORY:]
         config.atomic_json_write(path, hist)
+    if app != "annotate":
+        _bump_stats(final, seconds)
+
+
+# ── Lifetime stats (kept even after history entries are purged) ───────────
+TYPING_WPM = 40  # average typing speed used for "time saved"
+
+
+def _stats_path() -> str:
+    import os
+    return os.path.join(config._get_user_data_dir(), "stats.json")
+
+
+def _seed() -> dict[str, Any]:
+    """First run of the stats feature: start from whatever history is still on disk."""
+    st: dict[str, Any] = {"words": 0, "dictations": 0, "seconds": 0.0, "days": {}}
+    for e in load():
+        if e.get("app") == "annotate":
+            continue
+        n = len(str(e.get("text", "")).split())
+        st["words"] += n
+        st["dictations"] += 1
+        st["seconds"] += float(e.get("seconds", 0.0) or 0.0)
+        day = str(e.get("time", ""))[:10]
+        if day:
+            st["days"][day] = st["days"].get(day, 0) + n
+    return st
+
+
+def _bump_stats(text: str, seconds: float) -> None:
+    import os
+    words = len(text.split())
+    if not words:
+        return
+    path = _stats_path()
+    with config._lock_for(path):
+        if not os.path.exists(path):
+            st = _seed()   # history already holds this entry
+            config.atomic_json_write(path, st)
+            return
+        st = config.atomic_json_read(path, default={})
+        if not isinstance(st, dict):
+            st = {}
+        st["words"] = int(st.get("words", 0)) + words
+        st["dictations"] = int(st.get("dictations", 0)) + 1
+        st["seconds"] = round(float(st.get("seconds", 0.0)) + float(seconds or 0.0), 1)
+        days = st.get("days") if isinstance(st.get("days"), dict) else {}
+        today = time.strftime("%Y-%m-%d")
+        days[today] = int(days.get(today, 0)) + words
+        st["days"] = dict(sorted(days.items())[-60:])  # keep two months for streaks
+        config.atomic_json_write(path, st)
+
+
+def stats() -> dict[str, Any]:
+    """Words today / this week / all time, dictations, minutes saved, day streak."""
+    import os
+    st = config.atomic_json_read(_stats_path(), default={}) if os.path.exists(_stats_path()) else _seed()
+    if not isinstance(st, dict):
+        st = {}
+    days = st.get("days") if isinstance(st.get("days"), dict) else {}
+    today = datetime.now().date()
+    week = sum(int(days.get((today - timedelta(days=i)).isoformat(), 0)) for i in range(7))
+    streak = 0
+    d = today if days.get(today.isoformat()) else today - timedelta(days=1)
+    while days.get(d.isoformat()):
+        streak += 1
+        d -= timedelta(days=1)
+    words = int(st.get("words", 0))
+    spoken_min = float(st.get("seconds", 0.0)) / 60.0
+    saved = max(0.0, words / TYPING_WPM - spoken_min)
+    return {
+        "today": int(days.get(today.isoformat(), 0)),
+        "week": week,
+        "words": words,
+        "dictations": int(st.get("dictations", 0)),
+        "minutes_saved": round(saved),
+        "streak": streak,
+    }
 
 
 def load() -> list[dict[str, Any]]:

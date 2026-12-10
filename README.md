@@ -58,8 +58,19 @@ python -X utf8 tests/test_hinglish_cleanup.py
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-Output: `dist/Bolo.exe` (~225 MB — torch/transformers excluded from runtime;
-install `requirements-convert.txt` only if you need to convert a new STT model).
+Output (in `dist\`):
+
+| File | What it is |
+|---|---|
+| `BoloSetup-<ver>.exe` | Windows installer (~140 MB). Per-user, no admin needed; Start Menu + optional desktop/startup shortcuts; clean uninstall (asks before deleting your settings) |
+| `Bolo-<ver>-portable.zip` | Same app, unzip-and-run |
+| `Bolo\Bolo.exe` | The app folder itself (one-folder build: starts much faster than a single packed exe) |
+| `bolo-cli.exe` | Console companion (also copied into `Bolo\`) |
+
+The installer step needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)
+(`winget install JRSoftware.InnoSetup`); without it the build skips the installer.
+torch/transformers are not bundled; install `requirements-convert.txt` only if you
+need to convert a new STT model.
 
 ---
 
@@ -85,8 +96,10 @@ install `requirements-convert.txt` only if you need to convert a new STT model).
 | Hinglish models   | Oriserve *Hindi2Hinglish* Whisper fine-tunes (Apache-2.0): **Apex** (default on GPU, 814 MB), **Swift** (CPU, 76 MB), **Prime** (max accuracy, 1.5 GB). Write Roman Hinglish directly; downloaded on first use, pinned to a commit and SHA-256 checked |
 | Injection         | Clipboard paste (multi-line / unicode) or direct keystroke type  |
 | Spoken commands   | "comma", "full stop", "new line", "question mark" etc.           |
-| GUI               | Modern customtkinter dashboard + pystray tray                    |
-| Onboarding        | First-run 4-page wizard (welcome / mic test / language / practice) |
+| GUI               | customtkinter app: dashboard with usage stats (words today / this week, minutes saved, day streak) and recent dictations; tabbed Settings (General · Speech · Words & AI · Audio · Advanced · About) |
+| Status pill       | Small always-on-top pill at the bottom of the screen: listening / hands-free / transcribing / AI rewriting / inserted, with live waveform and timer. Never steals focus (toggle in Settings → General) |
+| Onboarding        | First-run 5-page wizard (welcome / mic test / language / on-device vs online engine / practice) |
+| Installer         | Inno Setup per-user installer + portable zip; friendly crash dialog that points to the logs |
 | History           | Searchable; kept 1 / 7 / 30 / 90 days (you choose)                |
 | Persistence       | Atomic JSON IO with per-path locks; settings, history, `vocabulary.json`, `replacements.json` in `%APPDATA%\Bolo\` |
 | Auto-startup      | Optional Windows Run-on-Startup registry entry                    |

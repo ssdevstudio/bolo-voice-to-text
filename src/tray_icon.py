@@ -1,6 +1,4 @@
-import math
 import threading
-import tkinter as tk
 from typing import Any, Callable, Optional
 
 import pystray
@@ -102,86 +100,13 @@ class TrayIcon:
             self.create_icon_image(config.ACCENT_COLOR),
             menu=self._setup_menu()
         )
-        self._tk_thread = threading.Thread(target=self._run_tk, daemon=True)
-        self._tk_thread.start()
         self.icon.run()
 
-    def _run_tk(self) -> None:
-        try:
-            self._tk_root = tk.Tk()
-            self._tk_root.withdraw()
-            self._tk_root.overrideredirect(True)
-            self._tk_root.attributes("-topmost", True)
-            self._tk_root.attributes("-alpha", 1.0)
-            transparent_color = "#1a1a1a"
-            self._tk_root.configure(bg=transparent_color)
-            self._tk_root.attributes("-transparentcolor", transparent_color)
-            self._canvas = tk.Canvas(
-                self._tk_root,
-                width=200, height=60,
-                bg=transparent_color, highlightthickness=0
-            )
-            self._canvas.pack(padx=10, pady=5)
-            screen_width = self._tk_root.winfo_screenwidth()
-            screen_height = self._tk_root.winfo_screenheight()
-            window_width = 220
-            window_height = 70
-            x = (screen_width // 2) - (window_width // 2)
-            y = screen_height - 150
-            self._tk_root.geometry(f"{window_width}x{window_height}+{x}+{y}")
-            self._update_scheduled = True
-            self._update_waveform()
-            self._tk_root.mainloop()
-        except Exception as e:
-            print(f"Tray icon error: {e}")
-
-    def _update_waveform(self) -> None:
-        try:
-            if self._tk_root and self._status_visible:
-                self._canvas.delete("all")
-                vol = 0
-                if self.volume_provider:
-                    vol = getattr(self.volume_provider, 'current_volume', 0)
-                target_vol = min(1.0, vol / 3000.0)
-                self.smoothed_vol += (target_vol - self.smoothed_vol) * 0.3
-                self.time_step += 0.2
-                num_bars = 15
-                w = 200
-                h = 60
-                bar_w = 4
-                gap = 6
-                total_w = num_bars * bar_w + (num_bars - 1) * gap
-                start_x = (w - total_w) / 2
-                for i in range(num_bars):
-                    dist = abs(i - num_bars / 2) / (num_bars / 2)
-                    bell = max(0, 1.0 - dist * dist)
-                    idle_ripple = math.sin(self.time_step + i * 0.5) * 0.15 + 0.15
-                    bar_scale = (self.smoothed_vol * 0.8 + idle_ripple) * bell
-                    bar_h = max(4, h * bar_scale)
-                    x = start_x + i * (bar_w + gap) + (bar_w / 2)
-                    y0 = (h - bar_h) / 2
-                    y1 = y0 + bar_h
-                    self._canvas.create_line(x, y0, x, y1, width=bar_w, capstyle=tk.ROUND, fill=config.RECORDING_COLOR)
-            if self._tk_root and self._update_scheduled:
-                self._tk_root.after(30, self._update_waveform)
-        except Exception:
-            if self._tk_root:
-                try:
-                    self._tk_root.after(30, self._update_waveform)
-                except RuntimeError:
-                    pass
-
     def show_status(self, text: str, color: Optional[str] = None) -> None:
-        with self._lock:
-            self._status_visible = True
-            if self._tk_root:
-                self._tk_root.after(0, self._tk_root.deiconify)
+        """Kept for compatibility; the floating status lives in src/overlay.py now."""
 
     def hide_status(self) -> None:
-        with self._lock:
-            self._status_visible = False
-            if self._tk_root:
-                self._tk_root.after(0, self._tk_root.withdraw)
+        """Kept for compatibility; see src/overlay.py."""
 
     def set_icon_state(self, recording: bool = False) -> None:
         color = config.RECORDING_COLOR if recording else config.ACCENT_COLOR

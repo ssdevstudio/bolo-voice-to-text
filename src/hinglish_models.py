@@ -78,7 +78,7 @@ MODELS: dict[str, HinglishModel] = {
 
 # Setting values shown in the UI, in order.
 CHOICES: dict[str, str] = {
-    "auto": "Auto (Apex on GPU, Swift on CPU)",
+    "auto": "Auto — Apex on GPU, Swift on CPU",
     "apex": MODELS["apex"].label,
     "swift": MODELS["swift"].label,
     "prime": MODELS["prime"].label,

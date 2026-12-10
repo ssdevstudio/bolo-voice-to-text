@@ -10,6 +10,7 @@ from PIL import Image, ImageDraw
 
 from . import config, hinglish_models, history, meeting_store, modes, text_output
 from .audio_engine import is_whisper_model_downloaded
+from .ui_icons import icon
 from .utils import set_run_on_startup
 
 # Colors & Fonts synced with config.py
@@ -32,6 +33,8 @@ def _f(sz: int, w: str = "normal") -> Any:
 
 def create_default_icon() -> str:
     p = os.path.join(os.path.dirname(__file__), "icon.ico")
+    if os.path.exists(p):
+        return p
     img = Image.new("RGBA",(256,256),(0,0,0,0)); d = ImageDraw.Draw(img)
     for r in [(108,32,148,224),(56,80,96,176),(160,80,200,176),(4,112,44,144),(212,112,252,144)]:
         d.rectangle(r, fill=ACC)
@@ -55,43 +58,58 @@ class PulseDot(ctk.CTkCanvas):
         self.after(30, self._run)
 
 class MicOrb(ctk.CTkCanvas):
+    """Anti-aliased mic orb (Pillow, 3× supersampled) with idle / listening / processing states."""
     def __init__(self, p: Any, size: int = 148, **kw: Any) -> None:
-        kw.pop("bg", None)
-        super().__init__(p, width=size, height=size, highlightthickness=0, bg=BG, **kw)
-        self.sz=size; self._on=False; self._proc=False; self._s=0.0; self._draw()
+        self._bg = kw.pop("bg", BG)
+        super().__init__(p, width=size, height=size, highlightthickness=0, bg=self._bg, **kw)
+        self.sz = size; self._on = False; self._proc = False; self._s = 0.0; self._img = None
+        self._draw()
+
+    @staticmethod
+    def _rgb(c: str) -> tuple:
+        c = c.lstrip("#"); return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4)) + (255,)
+
     def _draw(self) -> None:
-        self.delete("all"); c=self.sz//2; R=52
+        from PIL import ImageTk
+        k = 3; n = self.sz * k; c = n / 2; R = n * 0.34
+        img = Image.new("RGBA", (n, n), self._rgb(self._bg)); d = ImageDraw.Draw(img)
+        def disc(r, col, outline=None, width=0):
+            d.ellipse((c - r, c - r, c + r, c + r), fill=col, outline=outline, width=width)
         if self._on:
-            p=math.sin(self._s)*0.5+0.5
-            for rr,col in [(R+22+int(p*8),"#280810"),(R+14+int(p*5),"#4a1020"),(R+7+int(p*3),"#7a1828")]:
-                self.create_oval(c-rr,c-rr,c+rr,c+rr, fill=col, outline="")
-            self.create_oval(c-R,c-R,c+R,c+R, fill=ACC, outline="")
+            p = math.sin(self._s) * 0.5 + 0.5
+            for extra, col in ((0.30 + p * 0.06, "#240a0e"), (0.20 + p * 0.04, "#3d1018"), (0.10 + p * 0.03, "#6a1622")):
+                disc(R * (1 + extra), self._rgb(col))
+            disc(R, self._rgb(ACC))
+            mic = "#ffffff"
         elif self._proc:
-            # Thinking / Processing animation (rotating ring)
-            self._s += 0.15
-            self.create_oval(c-R,c-R,c+R,c+R, fill="#1a1400", outline=MUT, width=1)
-            # Draw rotating arc
-            angle = (self._s * 50) % 360
-            self.create_arc(c-R, c-R, c+R, c+R, start=angle, extent=60, outline=ACC, width=3, style="arc")
-            self.create_arc(c-R, c-R, c+R, c+R, start=angle+180, extent=60, outline=ACC, width=3, style="arc")
+            disc(R, self._rgb(CRD), outline=self._rgb(BDR), width=2 * k)
+            a = (self._s * 50) % 360
+            box = (c - R, c - R, c + R, c + R)
+            for off in (0, 180):
+                d.arc(box, a + off, a + off + 70, fill=self._rgb("#f59e0b"), width=3 * k)
+            mic = "#f59e0b"
         else:
-            self.create_oval(c-R-1,c-R-1,c+R+1,c+R+1, fill=CRD2, outline="")
-            self.create_oval(c-R,c-R,c+R,c+R, fill=CRD, outline=BDR, width=2)
-        col = ACC if self._on else (ACC if self._proc else MUT)
-        mt=c-16; mb=c+10; mc=c
-        self.create_rectangle(mc-7,mt,mc+7,mb, fill=col, outline="", width=0)
-        self.create_arc(mc-8,mb-3,mc+8,mb+11, start=0,extent=-180, style="arc", outline=col, width=3)
-        self.create_line(mc,mb+8,mc,mb+17, fill=col, width=3)
-        self.create_line(mc-9,mb+17,mc+9,mb+17, fill=col, width=3)
-    def start(self) -> None: self._on=True; self._proc=False; self._anim()
-    def stop(self) -> None: self._on=False; self._proc=False; self._draw()
-    def processing(self) -> None: self._on=False; self._proc=True; self._proc_anim()
+            disc(R + 2 * k, self._rgb(CRD2))
+            disc(R, self._rgb(CRD), outline=self._rgb(BDR), width=2 * k)
+            mic = MUT
+        from .ui_icons import pil_icon
+        ic = pil_icon("mic", mic, int(R * 0.95))
+        img.alpha_composite(ic, (int(c - ic.width / 2), int(c - ic.height / 2)))
+        self._img = ImageTk.PhotoImage(img.resize((self.sz, self.sz), Image.LANCZOS))
+        self.delete("all"); self.create_image(0, 0, image=self._img, anchor="nw")
+
+    def start(self) -> None:
+        self._on = True; self._proc = False; self._anim()
+    def stop(self) -> None:
+        self._on = False; self._proc = False; self._draw()
+    def processing(self) -> None:
+        self._on = False; self._proc = True; self._proc_anim()
     def _proc_anim(self) -> None:
         if not self._proc: return
-        self._draw(); self.after(30, self._proc_anim)
+        self._s += 0.15; self._draw(); self.after(33, self._proc_anim)
     def _anim(self) -> None:
         if not self._on: return
-        self._s+=0.10; self._draw(); self.after(30, self._anim)
+        self._s += 0.10; self._draw(); self.after(33, self._anim)
 
 class WaveformCanvas(ctk.CTkCanvas):
     def __init__(self, p: Any, **kw: Any) -> None:
@@ -110,12 +128,17 @@ class WaveformCanvas(ctk.CTkCanvas):
             self.create_line(x,y0,x,y0+bh, width=bw, capstyle="round", fill=self.color)
         self.after(30, self._anim)
 
+def _nav_icon(name: str, color: str) -> Any:
+    return icon(name, color, 18)
+
+
 class NavItem(ctk.CTkFrame):
     def __init__(self, p: Any, icon: str, label: str, cmd: Callable[[], None], **kw: Any) -> None:
         super().__init__(p, fg_color="transparent", cursor="hand2", corner_radius=8, **kw)
         self._active=False; self._cmd=cmd
         self._bar=ctk.CTkFrame(self, width=3, height=30, fg_color=ACC, corner_radius=2)
-        self._ico=ctk.CTkLabel(self, text=icon, font=(FONT, 15), text_color=MUT, width=26)
+        self._icon_name = icon
+        self._ico=ctk.CTkLabel(self, text="", image=_nav_icon(icon, MUT), width=26)
         self._ico.pack(side="left", padx=(14,6), pady=10)
         self._lbl=ctk.CTkLabel(self, text=label, font=_f(13), text_color=MUT, anchor="w")
         self._lbl.pack(side="left", pady=10)
@@ -128,12 +151,12 @@ class NavItem(ctk.CTkFrame):
         self.configure(fg_color=CRD if v else "transparent")
         if v: self._bar.place(x=0, rely=0.5, anchor="w")
         else: self._bar.place_forget()
-        self._ico.configure(text_color=ACC if v else MUT)
+        self._ico.configure(image=_nav_icon(self._icon_name, ACC if v else MUT))
         self._lbl.configure(text_color=TXT if v else MUT, font=_f(13, "bold" if v else "normal"))
     def _hover(self, h: bool) -> None:
         if not self._active:
             self.configure(fg_color=CRD2 if h else "transparent")
-            self._ico.configure(text_color=TXT if h else MUT)
+            self._ico.configure(image=_nav_icon(self._icon_name, TXT if h else MUT))
             self._lbl.configure(text_color=TXT if h else MUT)
 
 class HistoryCard(ctk.CTkFrame):
@@ -197,7 +220,7 @@ class BildGUI(ctk.CTk):
         self.on_settings_change = on_settings_change
         self.on_exit_callback = on_exit
         self.title(config.APP_NAME)
-        self.geometry("860x590"); self.minsize(720, 500)
+        self.geometry("960x660"); self.minsize(820, 560)
         ctk.set_appearance_mode("dark")
         self.configure(fg_color=BG)
         try: self.iconbitmap(create_default_icon())
@@ -217,7 +240,8 @@ class BildGUI(ctk.CTk):
         bf = ctk.CTkFrame(sb, fg_color="transparent")
         bf.grid(row=0, column=0, sticky="ew", padx=16, pady=(24,12))
         ctk.CTkLabel(bf, text="Bolo", font=_f(28,"bold"), text_color=ACC, anchor="w").pack(anchor="w")
-        ctk.CTkLabel(bf, text="Voice · AI · Local", font=_f(9), text_color=MUT, anchor="w").pack(anchor="w")
+        ctk.CTkLabel(bf, text="Voice typing · runs on your PC", font=_f(9), text_color=MUT,
+                     anchor="w").pack(anchor="w")
 
         # Separator
         ctk.CTkFrame(sb, height=1, fg_color=BDR).grid(row=1, column=0, sticky="ew", padx=14, pady=(0,8))
@@ -230,10 +254,10 @@ class BildGUI(ctk.CTk):
             item = NavItem(nf, icon, label, lambda i=i, fn=fn: self._switch(i, fn))
             item.pack(fill="x", pady=2)
             self._navs.append(item)
-        _nav(0, "⌂", "Dashboard",  self._show_dash)
-        _nav(1, "⧖", "History",    self._show_hist)
-        _nav(2, "◉", "Meetings",   self._show_meet)
-        _nav(3, "⚙", "Settings",   self._show_sett)
+        _nav(0, "home", "Dashboard",  self._show_dash)
+        _nav(1, "history", "History", self._show_hist)
+        _nav(2, "meetings", "Meetings", self._show_meet)
+        _nav(3, "settings", "Settings", self._show_sett)
 
         # Spacer
         ctk.CTkFrame(sb, fg_color="transparent").grid(row=3, column=0)
@@ -242,6 +266,8 @@ class BildGUI(ctk.CTk):
         quit_area = ctk.CTkFrame(sb, fg_color="transparent")
         quit_area.grid(row=4, column=0, sticky="ew", padx=0, pady=(0,0))
         ctk.CTkFrame(quit_area, height=1, fg_color=BDR).pack(fill="x")
+        ctk.CTkLabel(quit_area, text=f"Version {config.VERSION}", font=_f(9), text_color=MUT,
+                     anchor="w").pack(fill="x", padx=16, pady=(8, 0))
         ctk.CTkButton(quit_area, text="  Quit",
             fg_color="transparent", hover_color="#1f0505",
             text_color="#cc3333", anchor="w",
@@ -300,6 +326,40 @@ class BildGUI(ctk.CTk):
             self.update_engine_info()
         except Exception:
             pass
+        self.refresh_dashboard()
+
+    def refresh_dashboard(self) -> None:
+        """Stats tiles + the three most recent dictations."""
+        try:
+            st = history.stats()
+            for key, lbl in self._stat_vals.items():
+                n = st.get(key, 0)
+                lbl.configure(text=f"{n:,}")
+            for w in self._recent.winfo_children():
+                w.destroy()
+            items = [e for e in history.load() if e.get("app") != "annotate"][-3:]
+            if not items:
+                ctk.CTkLabel(self._recent, text=f"Your dictations will show up here. "
+                             f"Hold {config.ACTIVATION_KEY.upper()} and start talking.",
+                             font=_f(12), text_color=MUT).pack(pady=22)
+                return
+            for i, e in enumerate(reversed(items)):
+                if i:
+                    ctk.CTkFrame(self._recent, height=1, fg_color=BDR).pack(fill="x", padx=14)
+                row = ctk.CTkFrame(self._recent, fg_color="transparent")
+                row.pack(fill="x", padx=14, pady=8)
+                text = str(e.get("text", ""))
+                short = text if len(text) <= 90 else text[:88] + "…"
+                ctk.CTkButton(row, text="", image=icon("copy", MUT, 14), width=28, height=26,
+                              fg_color="transparent", hover_color=CRD2,
+                              command=lambda t=text: pyperclip.copy(t)).pack(side="right")
+                meta = " · ".join(x for x in (str(e.get("time", ""))[11:16], e.get("app", "")) if x)
+                ctk.CTkLabel(row, text=meta, font=_f(10), text_color=MUT, width=110,
+                             anchor="e").pack(side="right", padx=(8, 4))
+                ctk.CTkLabel(row, text=short, font=_f(12), text_color=TXT, anchor="w",
+                             justify="left").pack(side="left", fill="x", expand=True)
+        except Exception as ex:
+            print(f"[GUI] dashboard refresh failed: {ex}")
 
     def _show_hist(self) -> None: self.refresh_history()
     def _show_sett(self) -> None:
@@ -320,8 +380,11 @@ class BildGUI(ctk.CTk):
     def _show_meet(self) -> None:     self.refresh_meetings()
 
     def refresh_history_if_visible(self) -> None:
-        if getattr(self, "_active_idx", -1) == 1:
+        idx = getattr(self, "_active_idx", -1)
+        if idx == 1:
             self.refresh_history()
+        elif idx == 0:
+            self.refresh_dashboard()
 
     def set_last_info(self, text: str) -> None:
         """'Default mode · hinglish-apex · AI: off in Default mode' under the mic."""
@@ -360,36 +423,64 @@ class BildGUI(ctk.CTk):
             text_color=ACC, fg_color=CRD, corner_radius=6)
         self.lang_badge.pack(side="right", padx=(0, 4), pady=8)
 
-        # Orb center
-        mid = ctk.CTkFrame(v, fg_color=BG)
-        mid.pack(fill="both", expand=True)
-        mid.grid_rowconfigure(0, weight=1); mid.grid_columnconfigure(0, weight=1)
-        box = ctk.CTkFrame(mid, fg_color=BG)
-        box.grid(row=0, column=0)
+        # Body
+        body = ctk.CTkFrame(v, fg_color=BG)
+        body.pack(fill="both", expand=True, padx=22, pady=(16, 10))
 
-        self.mic_orb = MicOrb(box, size=148)
-        self.mic_orb.pack(pady=(24,12))
-
-        self.status_lbl = ctk.CTkLabel(box, text="Ready to transcribe",
-            font=_f(20,"bold"), text_color=TXT)
-        self.status_lbl.pack()
-
-        self.hotkey_lbl = ctk.CTkLabel(box,
+        # Hero card: orb + status
+        hero = ctk.CTkFrame(body, fg_color=CRD, corner_radius=14, border_width=1, border_color=BDR)
+        hero.pack(fill="x")
+        hin = ctk.CTkFrame(hero, fg_color="transparent")
+        hin.pack(fill="x", padx=20, pady=12)
+        self.mic_orb = MicOrb(hin, size=112, bg=CRD)
+        self.mic_orb.pack(side="left")
+        info = ctk.CTkFrame(hin, fg_color="transparent")
+        info.pack(side="left", fill="both", expand=True, padx=(18, 0))
+        self.status_lbl = ctk.CTkLabel(info, text="Ready to transcribe",
+            font=_f(20, "bold"), text_color=TXT, anchor="w")
+        self.status_lbl.pack(anchor="w")
+        self.hotkey_lbl = ctk.CTkLabel(info,
             text=f"Hold  {config.ACTIVATION_KEY.upper()}  to record",
-            font=_f(12), text_color=MUT)
-        self.hotkey_lbl.pack(pady=(4,2))
+            font=_f(12), text_color=MUT, anchor="w")
+        self.hotkey_lbl.pack(anchor="w", pady=(2, 0))
+        self.engine_info_label = ctk.CTkLabel(info, text="", font=_f(10), text_color=MUT, anchor="w")
+        self.engine_info_label.pack(anchor="w", pady=(6, 0))
+        self.last_info_lbl = ctk.CTkLabel(info, text="", font=_f(10), text_color=MUT, anchor="w",
+                                          wraplength=520, justify="left")
+        self.last_info_lbl.pack(anchor="w")
+        self.live_lbl = ctk.CTkLabel(info, text="", font=_f(12), text_color=TXT, anchor="w",
+                                     wraplength=520, justify="left")
+        self.live_lbl.pack(anchor="w", pady=(4, 0))
+        self.waveform = WaveformCanvas(info, width=240, height=22, bg=CRD)
+        self.waveform.pack(anchor="w", pady=(2, 0))
 
-        self.engine_info_label = ctk.CTkLabel(box, text="", font=_f(10), text_color=MUT)
-        self.engine_info_label.pack()
-        self.live_lbl = ctk.CTkLabel(box, text="", font=_f(12), text_color=TXT,
-                                     wraplength=460, justify="center")
-        self.live_lbl.pack(pady=(6, 0))
-        self.last_info_lbl = ctk.CTkLabel(box, text="", font=_f(10), text_color=MUT,
-                                          wraplength=460, justify="center")
-        self.last_info_lbl.pack(pady=(2, 0))
+        # Stats tiles
+        tiles = ctk.CTkFrame(body, fg_color="transparent")
+        tiles.pack(fill="x", pady=(12, 0))
+        self._stat_vals = {}
+        for i, (key, icon_name, label) in enumerate((("today", "chat", "Words today"),
+                                                      ("week", "chart", "Words this week"),
+                                                      ("minutes_saved", "clock", "Minutes saved"),
+                                                      ("streak", "bolt", "Day streak"))):
+            tiles.grid_columnconfigure(i, weight=1, uniform="tile")
+            t = ctk.CTkFrame(tiles, fg_color=CRD, corner_radius=12, border_width=1, border_color=BDR)
+            t.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0 if i == 3 else 6))
+            top = ctk.CTkFrame(t, fg_color="transparent")
+            top.pack(fill="x", padx=14, pady=(12, 0))
+            ctk.CTkLabel(top, text="", image=icon(icon_name, ACC, 16), width=16).pack(side="left")
+            ctk.CTkLabel(top, text=label, font=_f(10), text_color=MUT).pack(side="left", padx=(6, 0))
+            val = ctk.CTkLabel(t, text="0", font=_f(22, "bold"), text_color=TXT, anchor="w")
+            val.pack(anchor="w", padx=14, pady=(2, 10))
+            self._stat_vals[key] = val
 
-        self.waveform = WaveformCanvas(box, width=260, height=40, bg=BG)
-        self.waveform.pack(pady=(10,24))
+        # Recent dictations
+        rh = ctk.CTkFrame(body, fg_color="transparent")
+        rh.pack(fill="x", pady=(14, 4))
+        ctk.CTkLabel(rh, text="Recent", font=_f(12, "bold"), text_color=TXT).pack(side="left")
+        ctk.CTkButton(rh, text="View all", width=70, height=24, fg_color="transparent", hover_color=CRD2,
+                      text_color=MUT, font=_f(11), command=self.show_history).pack(side="right")
+        self._recent = ctk.CTkFrame(body, fg_color=CRD, corner_radius=12, border_width=1, border_color=BDR)
+        self._recent.pack(fill="both", expand=True)
 
         # Language strip (bottom)
         strip = ctk.CTkFrame(v, fg_color=CRD, corner_radius=0, height=58)
@@ -567,16 +658,33 @@ class BildGUI(ctk.CTk):
         ctk.CTkFrame(hdr, height=1, fg_color=BDR).pack(fill="x", side="bottom")
         ctk.CTkLabel(hdr, text="Settings", font=_f(13,"bold"), text_color=TXT).pack(side="left", padx=20)
 
+        # Tabs
+        self._sett_tab_names = ["General", "Speech", "Words & AI", "Audio", "Advanced", "About"]
+        self._sett_tabs: dict[str, list] = {n: [] for n in self._sett_tab_names}
+        tabbar = ctk.CTkFrame(v, fg_color=BG, corner_radius=0)
+        tabbar.pack(fill="x", padx=18, pady=(12, 0))
+        self.sett_tabbar = ctk.CTkSegmentedButton(
+            tabbar, values=self._sett_tab_names, command=self.show_settings_tab,
+            fg_color=CRD, selected_color=ACC, selected_hover_color=ACC2,
+            unselected_color=CRD, unselected_hover_color=CRD2, text_color=TXT,
+            font=_f(12), height=32, corner_radius=8)
+        self.sett_tabbar.pack(anchor="w")
+
         # CTkScrollableFrame — full remaining space
         sc = ctk.CTkScrollableFrame(v, fg_color=BG, corner_radius=0,
             scrollbar_button_color=CRD2, scrollbar_button_hover_color=BDR)
         sc.pack(fill="both", expand=True)
         sc.grid_columnconfigure(0, weight=1)
+        self._sett_scroll = sc
+        cur = ["General"]
+
+        def tab(name):
+            cur[0] = name
 
         def grp(title):
             """Labelled group card"""
             wrap = ctk.CTkFrame(sc, fg_color="transparent")
-            wrap.pack(fill="x", padx=18, pady=(10,0))
+            self._sett_tabs[cur[0]].append((wrap, dict(fill="x", padx=18, pady=(10, 0))))
             ctk.CTkLabel(wrap, text=title, font=_f(9), text_color=MUT, anchor="w").pack(anchor="w", padx=2)
             card = ctk.CTkFrame(wrap, fg_color=CRD, corner_radius=12,
                                  border_width=1, border_color=BDR)
@@ -641,10 +749,16 @@ class BildGUI(ctk.CTk):
         self.annotate_switch = sw(r2f, lambda: self._bool_setting("ANNOTATE_ENABLED", self.annotate_switch, "annotate"),
                                   config.ANNOTATE_ENABLED)
 
+        r2g = row(c1, "Floating Status Pill",
+                  "Small pill near the bottom of the screen while you dictate: listening, transcribing, inserted.")
+        self.overlay_switch = sw(r2g, lambda: self._bool_setting("SHOW_OVERLAY", self.overlay_switch, None),
+                                 config.SHOW_OVERLAY)
+
         r3 = row(c1, "Beep Sounds", "Audio feedback when recording starts and stops.", last=True)
         self.beep_switch = sw(r3, self.toggle_beeps, config.BEEP_ON_START)
 
         # ── Engine card ───────────────────────────────────────────────────
+        tab("Speech")
         c2 = grp("TRANSCRIPTION ENGINE")
         eng_def = next((label for label, c in config.TRANSCRIPTION_ENGINES.items()
                          if c==config.TRANSCRIPTION_ENGINE),
@@ -680,7 +794,7 @@ class BildGUI(ctk.CTk):
         self._hinglish_labels = dict(hinglish_models.CHOICES)
         self.hinglish_option = opt(r_hm, list(self._hinglish_labels.values()), self.change_hinglish_model,
                                    self._hinglish_labels.get(config.HINGLISH_MODEL, self._hinglish_labels["auto"]),
-                                   w=270)
+                                   w=300)
         hdl = ctk.CTkFrame(c3b, fg_color="transparent")
         hdl.pack(fill="x", padx=18, pady=(0, 8))
         self.hinglish_btn = ctk.CTkButton(hdl, text="Download", width=140,
@@ -717,6 +831,7 @@ class BildGUI(ctk.CTk):
         self.spoken_cmd_switch = sw(r_sc, self.toggle_spoken_commands, config.SPOKEN_COMMANDS)
 
         # ── Words card (Hex-style vocabulary + replacements) ─────────────
+        tab("Words & AI")
         c_words = grp("WORDS")
         r_voc = row(c_words, "Vocabulary",
                     "Names and terms Bolo should know. Whisper listens for them; every engine fixes their spelling.")
@@ -766,6 +881,7 @@ class BildGUI(ctk.CTk):
         self.refresh_ai_modes_hint()
 
         # ── Audio card ──────────────────────────────────────────────────
+        tab("Audio")
         c4 = grp("AUDIO QUALITY")
         r_mic = row(c4, "Microphone", "Which microphone Bolo listens to.")
         self.mic_option = opt(r_mic, ["Windows default"], self.change_mic,
@@ -783,6 +899,7 @@ class BildGUI(ctk.CTk):
         opt(r8, ["0.2s", "0.5s", "0.8s", "1.0s"], self.change_post_roll, f"{config.POST_ROLL_SECONDS}s", w=100)
 
         # ── Advanced card ───────────────────────────────────────────────
+        tab("Advanced")
         c_adv = grp("ADVANCED")
         r_api = row(c_adv, "Local API + bolo-cli",
                     f"Lets your own tools and bolo-cli use Bolo on 127.0.0.1:{config.API_PORT} (token-protected).")
@@ -796,12 +913,100 @@ class BildGUI(ctk.CTk):
                                 config.CHECK_UPDATES)
 
         # Reset button
-        ctk.CTkButton(sc, text="Reset to Defaults",
+        reset = ctk.CTkButton(sc, text="Reset to Defaults",
             fg_color="transparent", border_width=1, border_color=BDR,
             text_color=MUT, hover_color=CRD2, corner_radius=8,
-            font=_f(11), height=30, command=self.reset_all_settings
-        ).pack(anchor="w", padx=18, pady=(8,24))
+            font=_f(11), height=30, command=self.reset_all_settings)
+        self._sett_tabs["Advanced"].append((reset, dict(anchor="w", padx=18, pady=(12, 24))))
+
+        tab("About")
+        self._build_about(grp, row)
+
+        self.sett_tabbar.set("General")
+        self.show_settings_tab("General")
         return v
+
+    def show_settings_tab(self, name: str) -> None:
+        for items in self._sett_tabs.values():
+            for w, _kw in items:
+                w.pack_forget()
+        for w, kw in self._sett_tabs.get(name, []):
+            w.pack(**kw)
+        try:
+            self._sett_scroll._parent_canvas.yview_moveto(0)
+        except Exception:
+            pass
+        if self.sett_tabbar.get() != name:
+            self.sett_tabbar.set(name)
+
+    def _build_about(self, grp: Callable, row: Callable) -> None:
+        import webbrowser
+        card = grp("ABOUT")
+        top = ctk.CTkFrame(card, fg_color="transparent")
+        top.pack(fill="x", padx=18, pady=(16, 6))
+        ctk.CTkLabel(top, text="Bolo", font=_f(26, "bold"), text_color=ACC).pack(anchor="w")
+        ctk.CTkLabel(top, text=f"Version {config.VERSION} · voice typing for Windows",
+                     font=_f(12), text_color=TXT).pack(anchor="w")
+        ctk.CTkLabel(top, text="Hold a key, speak in Hinglish, English or 10 Indian languages, "
+                     "and Bolo types it into any app.", font=_f(11), text_color=MUT,
+                     wraplength=560, justify="left").pack(anchor="w", pady=(4, 0))
+        btns = ctk.CTkFrame(card, fg_color="transparent")
+        btns.pack(fill="x", padx=18, pady=(10, 16))
+
+        def b(text, cmd, primary=False):
+            ctk.CTkButton(btns, text=text, height=30, corner_radius=8, font=_f(11),
+                          fg_color=ACC if primary else CRD2, hover_color=ACC2 if primary else BDR,
+                          text_color="white" if primary else TXT, command=cmd).pack(side="left", padx=(0, 8))
+        b("Check for updates", self.check_updates_now, primary=True)
+        b("Open data folder", lambda: os.startfile(config._get_user_data_dir()))
+        b("Open logs", lambda: os.startfile(os.path.join(config._get_user_data_dir(), "logs")))
+        b("GitHub", lambda: webbrowser.open("https://github.com/ssdevstudio/bolo-voice-to-text"))
+        self.about_update_lbl = ctk.CTkLabel(card, text="", font=_f(11), text_color=MUT)
+        self.about_update_lbl.pack(anchor="w", padx=18, pady=(0, 12))
+
+        priv = grp("PRIVACY")
+        ctk.CTkLabel(priv, text=(
+            "With the Whisper engine, speech, history and meetings never leave this PC. "
+            "AI rewrite only talks to LM Studio / Ollama on 127.0.0.1 — cloud models are refused. "
+            "The Google engine sends audio to Google for recognition; choose Whisper to stay offline. "
+            "The only other network calls are model downloads and an optional daily update check."),
+            font=_f(11), text_color=MUT, wraplength=600, justify="left").pack(anchor="w", padx=18, pady=14)
+
+        cred = grp("CREDITS")
+        ctk.CTkLabel(cred, text=(
+            "Hinglish speech models: Oriserve Whisper-Hindi2Hinglish (Apex, Swift, Prime), Apache-2.0.\n"
+            "Speech engine: faster-whisper / CTranslate2 (MIT). Whisper by OpenAI (MIT).\n"
+            "Feature ideas: Hex by Anomaly Innovations (MIT).\n"
+            "Bolo is open source under the MIT License."),
+            font=_f(11), text_color=MUT, wraplength=600, justify="left").pack(anchor="w", padx=18, pady=14)
+
+    def check_updates_now(self) -> None:
+        self.about_update_lbl.configure(text="Checking…", text_color=MUT)
+
+        def run():
+            try:
+                from . import updates
+                info = updates.check(force=True, raise_errors=True)
+            except Exception as e:
+                info = None
+                err = str(e)
+            else:
+                err = ""
+
+            def show():
+                if info:
+                    ver, url = info
+                    self.about_update_lbl.configure(
+                        text=f"Bolo {ver} is available — click to download.", text_color=SUCCESS)
+                    self.about_update_lbl.bind("<Button-1>", lambda _e: __import__("webbrowser").open(url))
+                    self.show_update_banner(ver, url)
+                elif err:
+                    msg = "GitHub is rate-limiting checks, try later" if "403" in err else "you seem to be offline"
+                    self.about_update_lbl.configure(text=f"Couldn't check — {msg}.", text_color=ERROR)
+                else:
+                    self.about_update_lbl.configure(text="You're on the latest version.", text_color=SUCCESS)
+            self.after(0, show)
+        threading.Thread(target=run, daemon=True).start()
 
 
     # ── State ─────────────────────────────────────────────────────────────
@@ -849,7 +1054,6 @@ class BildGUI(ctk.CTk):
         query = self.history_search.get().strip().lower() if hasattr(self, "history_search") else ""
         total = len(items)
         if query:
-            words = query.split()
             items = history.search(query, items)
 
         for w in self.history_scroll.winfo_children():
@@ -872,6 +1076,7 @@ class BildGUI(ctk.CTk):
     def change_language(self, choice: str) -> None:
         code = config.SUPPORTED_LANGUAGES[choice]
         config.save_setting("DEFAULT_LANGUAGE", code); self.on_settings_change("language", code)
+        self.update_engine_info()
 
     def change_hotkey(self, choice: str) -> None:
         # Validate hotkey before saving
@@ -1105,8 +1310,14 @@ class BildGUI(ctk.CTk):
 
     def update_engine_info(self) -> None:
         e = config.TRANSCRIPTION_ENGINE
-        t = ("Engine: Google Speech (Online)" if e == "google"
-             else f"Engine: Whisper AI · {config.WHISPER_MODEL}")
+        if e == "google":
+            t = "Engine: Google Speech (online)"
+        elif config.DEFAULT_LANGUAGE == "xx-HI":
+            m = hinglish_models.MODELS.get(self._hinglish_target())
+            name = m.label.split(" —")[0] if m else "Zero-STT"
+            t = f"Engine: {name} Hinglish model · on this PC"
+        else:
+            t = f"Engine: Whisper {config.WHISPER_MODEL} · on this PC"
         if hasattr(self, "engine_info_label"): self.engine_info_label.configure(text=t)
 
     def _toggle_whisper_ui(self, engine: str) -> None:
@@ -1213,6 +1424,7 @@ class BildGUI(ctk.CTk):
             return
         self.refresh_hinglish_button()
         self.on_settings_change("hinglish_model", key)
+        self.update_engine_info()
 
     def _hinglish_target(self) -> str:
         app = getattr(self, "app", None)
@@ -1324,6 +1536,7 @@ class BildGUI(ctk.CTk):
         self.mode_option.set(config.SHORTCUT_MODE.capitalize())
         for sw_, val in ((self.double_tap_switch, config.DOUBLE_TAP_LOCK), (self.annotate_switch, config.ANNOTATE_ENABLED),
                          (self.live_switch, config.LIVE_PREVIEW), (self.ai_switch, config.AI_ENABLED),
+                         (self.overlay_switch, config.SHOW_OVERLAY),
                          (self.api_switch, config.API_ENABLED), (self.update_switch, config.CHECK_UPDATES)):
             (sw_.select if val else sw_.deselect)()
         self.mic_option.set("Windows default")

@@ -327,6 +327,18 @@ def test_ai_outcome_reported():
     print("test_ai_outcome_reported: PASS")
 
 
+def test_lifetime_stats():
+    st0 = history.stats()
+    history.add_entry("ek do teen chaar paanch", "", "xx-HI", app="notepad.exe", seconds=2.0)
+    history.add_entry("(annotation)", "", "xx-HI", app="annotate")       # not counted
+    st = history.stats()
+    assert st["words"] == st0["words"] + 5, (st0, st)
+    assert st["dictations"] == st0["dictations"] + 1
+    assert st["today"] >= 5 and st["week"] >= st["today"] and st["streak"] >= 1
+    assert st["minutes_saved"] >= 0
+    print("test_lifetime_stats: PASS")
+
+
 if __name__ == "__main__":
     test_ai_rewrite_local_only()
     test_modes_parse_and_match()
@@ -338,4 +350,5 @@ if __name__ == "__main__":
     test_update_version_compare()
     test_hinglish_models()
     test_ai_outcome_reported()
+    test_lifetime_stats()
     print("All feature tests passed.")

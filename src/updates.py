@@ -24,7 +24,7 @@ def is_newer(remote: str, local: str = config.VERSION) -> bool:
     return _ver(remote) > _ver(local)
 
 
-def check(force: bool = False, timeout: float = 5.0) -> tuple[str, str] | None:
+def check(force: bool = False, timeout: float = 5.0, raise_errors: bool = False) -> tuple[str, str] | None:
     """(version, url) when a newer release exists; None otherwise/offline."""
     state_path = os.path.join(config._get_user_data_dir(), _STATE)
     state = config.atomic_json_read(state_path, default={}) or {}
@@ -40,6 +40,8 @@ def check(force: bool = False, timeout: float = 5.0) -> tuple[str, str] | None:
         url = data.get("html_url") or RELEASES_PAGE
     except Exception as e:
         print(f"[Update] check failed: {e}")
+        if raise_errors:
+            raise
         return None
     config.atomic_json_write(state_path, {"checked": time.time(), "latest": latest, "url": url})
     return (latest, url) if latest and is_newer(latest) else None
