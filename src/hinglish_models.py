@@ -78,7 +78,7 @@ MODELS: dict[str, HinglishModel] = {
 
 # Setting values shown in the UI, in order.
 CHOICES: dict[str, str] = {
-    "auto": "Auto — Apex on GPU, Swift on CPU",
+    "auto": "Auto — Prime on 6 GB+ GPU, else Apex / Swift",
     "apex": MODELS["apex"].label,
     "swift": MODELS["swift"].label,
     "prime": MODELS["prime"].label,
@@ -108,12 +108,30 @@ def is_downloading(key: str) -> bool:
     return key in _downloading
 
 
-def resolve(choice: str | None, has_gpu: bool) -> str:
+# Auto picks Prime on GPUs with at least this much memory (it needs ~2 GB). Benchmarked:
+# Prime makes about half the mistakes of Apex on quiet or whispered speech.
+PRIME_MIN_VRAM_GB = 5.5
+
+
+def resolve(choice: str | None, has_gpu: bool, vram_gb: float = 0.0) -> str:
     """Setting value → model key ('apex', 'swift', 'prime' or 'zero-stt')."""
     choice = (choice or "auto").lower()
     if choice in MODELS or choice == "zero-stt":
         return choice
-    return "apex" if has_gpu else "swift"
+    if has_gpu:
+        return "prime" if vram_gb >= PRIME_MIN_VRAM_GB else "apex"
+    return "swift"
+
+
+def usable(preferred: str, choice: str | None) -> str:
+    """The model to use right now: ``preferred`` once downloaded; under Auto, any other
+    downloaded Hinglish model meanwhile (better than the old Zero-STT fallback)."""
+    if preferred not in MODELS or is_downloaded(preferred) or (choice or "auto").lower() != "auto":
+        return preferred
+    for k in ("apex", "prime", "swift"):
+        if k != preferred and is_downloaded(k):
+            return k
+    return preferred
 
 
 def download(key: str, progress_cb: Callable[[float, str], None] | None = None) -> bool:
@@ -198,6 +216,14 @@ _CASUAL = {
     "dekhie": "dekhiye", "bataie": "bataiye", "kijie": "kijiye", "lijie": "lijiye",
     "sunie": "suniye", "chalie": "chaliye", "boliye": "boliye", "baithie": "baithiye",
     "thik": "theek", "zaroorat": "zarurat",
+    "sirph": "sirf", "saph": "saaf", "maaph": "maaf", "taraph": "taraf", "pharak": "farak",
+    "zyaada": "zyada", "jyaada": "zyada", "jyada": "zyada", "ismen": "isme", "usmen": "usme",
+    "unmen": "unme", "inmen": "inme", "jismen": "jisme", "kismen": "kisme",
+    "achchha": "accha", "achchhe": "acche", "achchhi": "acchi", "bachcha": "baccha",
+    "bachche": "bacche", "kuchh": "kuch", "pichhle": "pichle", "pichhla": "pichla",
+    "poochh": "pooch", "puchh": "pooch", "karoonga": "karunga", "karoongi": "karungi",
+    "bataoonga": "bataunga", "jaoonga": "jaunga", "aaoonga": "aaunga", "shaayad": "shayad",
+    "banaana": "banana", "aese": "aise", "vaise": "waise",
 }
 # "lie"/"die" are only rewritten next to a Hindi helper verb ("kar die" → "kar diye").
 _CONTEXT_ONLY = {"lie", "die"}

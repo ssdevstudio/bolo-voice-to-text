@@ -1430,7 +1430,7 @@ class BildGUI(ctk.CTk):
         app = getattr(self, "app", None)
         eng = getattr(app, "audio_engine", None)
         if eng is not None:
-            return eng.hinglish_key()
+            return eng.preferred_hinglish_key()
         return hinglish_models.resolve(config.HINGLISH_MODEL, False)
 
     def refresh_hinglish_button(self) -> None:

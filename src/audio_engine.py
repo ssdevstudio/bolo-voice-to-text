@@ -69,6 +69,43 @@ _RE_ITRANS_MARKS = re.compile(r'[\^~`]')
 _RE_DEVA_LEAK = re.compile(r'[ऀ-ॿ]')
 
 
+GPU_VRAM_GB = 0.0   # filled in by _detect_device()
+
+# Silero VAD inside faster-whisper. Its default threshold (0.5) treats quiet or
+# whispered speech as silence and drops it; 0.3 keeps it (benchmarked: fewer errors
+# on normal, quiet and whispered clips, no extra hallucinations on silence).
+VAD_PARAMS = dict(threshold=0.3, min_speech_duration_ms=150,
+                  min_silence_duration_ms=600, speech_pad_ms=400)
+# Re-decode a segment with a little randomness only when the greedy pass looks bad
+# (repetition loop / very low confidence) — costs nothing on good audio.
+TEMPERATURE_FALLBACK = [0.0, 0.2, 0.4]
+_LOOP_RE = re.compile(r"\b(\w+(?:\s+\w+){0,2})(?:\s+\1){3,}\b", re.IGNORECASE)
+
+
+def _voiced_rms(audio: np.ndarray, frame: int = 320) -> float:
+    """RMS of the frames that carry speech (≥ 3× the noise floor), so long pauses
+    or a quiet room don't skew loudness normalisation."""
+    n = len(audio) // frame
+    if n == 0:
+        return float(np.sqrt(np.mean(audio ** 2)) + 1e-9) if len(audio) else 0.0
+    f = np.sqrt(np.mean(audio[:n * frame].reshape(n, frame) ** 2, axis=1))
+    floor = max(float(np.percentile(f, 20)) * 3, 1e-4)
+    voiced = f[f > floor]
+    return float(np.sqrt(np.mean(voiced ** 2))) if len(voiced) >= 5 else float(np.percentile(f, 90))
+
+
+def input_level(raw_data: bytes) -> dict:
+    """Speech level / noise floor of a raw int16 recording, in dBFS."""
+    a = np.frombuffer(raw_data, dtype=np.int16).astype(np.float32) / 32768.0
+    if not len(a):
+        return {"speech_db": -120.0, "noise_db": -120.0, "peak_db": -120.0}
+    n = len(a) // 320
+    f = np.sqrt(np.mean(a[:n * 320].reshape(n, 320) ** 2, axis=1)) if n else np.array([1e-6])
+    db = lambda x: round(20 * float(np.log10(max(x, 1e-6))), 1)  # noqa: E731
+    return {"speech_db": db(_voiced_rms(a)), "noise_db": db(float(np.percentile(f, 20))),
+            "peak_db": db(float(np.abs(a).max()))}
+
+
 def _detect_device() -> tuple[str, str]:
     """
     Advanced Hardware Detection for Bolo:
@@ -98,6 +135,8 @@ def _detect_device() -> tuple[str, str]:
             except Exception:
                 pass
             print(f"[Hardware] CUDA detected: {gpu_name}" + (f" ({vram_total:.1f}GB VRAM)" if vram_total else ""))
+            global GPU_VRAM_GB
+            GPU_VRAM_GB = vram_total
             # int8_float16: store weights as int8 (VRAM efficient), compute in float16 (fast GPU)
             return "cuda", "int8_float16"
     except ImportError:
@@ -450,11 +489,7 @@ class AudioEngine:
             compression_ratio_threshold=2.4,
             repetition_penalty=1.15,
             vad_filter=True,
-            vad_parameters=dict(
-                min_speech_duration_ms=250,
-                min_silence_duration_ms=500,
-                speech_pad_ms=400,
-            ),
+            vad_parameters=VAD_PARAMS,
         )
         hindi_text = " ".join([s.text.strip() for s in segs]).strip()
 
@@ -633,20 +668,26 @@ class AudioEngine:
         # 1. HPF — remove low-frequency hum/fan noise
         audio = self._high_pass_filter(audio, cutoff=config.HPF_CUTOFF, fs=16000)
 
-        # 2. RMS normalize to target loudness (single source of truth for level)
-        rms = float(np.sqrt(np.mean(audio ** 2)))
-        if rms > 1e-3:
-            audio = audio * (config.NORMALIZATION_RMS / rms)
+        # 2. Loudness: bring the *speech* (not the pauses) to the target level, so a
+        #    quiet voice or a whisper reaches the model as loud as normal speech.
+        #    Max +40 dB so pure room noise isn't blown up into "speech".
+        rms = _voiced_rms(audio)
+        if rms > 1e-5:
+            audio = audio * min(config.NORMALIZATION_RMS / rms, 100.0)
 
         # 3. Apply user-configurable digital gain (post-normalize)
         if config.DIGITAL_GAIN != 1.0:
             audio = audio * config.DIGITAL_GAIN
 
-        # 4. VAD trim on normalized signal
-        audio = self._trim_silence(audio, threshold=config.VAD_THRESHOLD * 1.2)
+        # 4. Peak limit by scaling (no tanh saturation: clipping distorts consonants)
+        peak = float(np.abs(audio).max()) if len(audio) else 0.0
+        if peak > 0.95:
+            audio = audio * (0.95 / peak)
 
-        # 5. Soft-clip to prevent hard distortion if gain pushed peaks > 1.0
-        audio = np.tanh(audio * 0.95)
+        # 5. Edge trim only for Google; local models use Silero VAD (gentler on
+        #    soft word endings)
+        if not for_whisper:
+            audio = self._trim_silence(audio, threshold=config.VAD_THRESHOLD * 1.2)
 
         # 6. Symmetric silence padding (gives ASR context at edges)
         pad_len = int(16000 * (config.SILENCE_PADDING_MS / 1000.0))
@@ -797,7 +838,16 @@ class AudioEngine:
         """Transcribe only. Output steps (replacements, modes, AI) and the
         history entry are handled by the caller via src.modes / src.history."""
         self.last_raw_text = ""
-        self.last_audio_seconds = len(b"".join(self.audio_frames)) / (self.rate * self.sample_width)
+        raw = b"".join(self.audio_frames)
+        self.last_audio_seconds = len(raw) / (self.rate * self.sample_width)
+        try:
+            self.last_input_level = input_level(raw)
+            lv = self.last_input_level
+            print(f"[Audio] Input level: speech {lv['speech_db']} dBFS, noise {lv['noise_db']} dBFS, "
+                  f"peak {lv['peak_db']} dBFS")
+        except Exception as e:
+            self.last_input_level = {}
+            print(f"[Audio] level check failed: {e}")
         return self._transcribe_audio(language)
 
     def _transcribe_audio(self, language: str) -> str:
@@ -836,6 +886,9 @@ class AudioEngine:
             if is_hinglish:
                 # 0. Dedicated Hinglish model (Oriserve Hindi2Hinglish: Apex/Swift)
                 key = self.hinglish_key()
+                pref = self.preferred_hinglish_key()
+                if pref != key and pref in hinglish_models.MODELS:
+                    hinglish_models.download_in_background(pref)
                 if key in hinglish_models.MODELS:
                     if hinglish_models.is_downloaded(key):
                         try:
@@ -905,8 +958,13 @@ class AudioEngine:
     # ------------------------------------------------------------------
     #  Dedicated Hinglish models
     # ------------------------------------------------------------------
+    def preferred_hinglish_key(self) -> str:
+        """The model the settings ask for (downloaded or not)."""
+        return hinglish_models.resolve(config.HINGLISH_MODEL, self._device == "cuda", GPU_VRAM_GB)
+
     def hinglish_key(self) -> str:
-        return hinglish_models.resolve(config.HINGLISH_MODEL, self._device == "cuda")
+        """The model to transcribe with now (see hinglish_models.usable)."""
+        return hinglish_models.usable(self.preferred_hinglish_key(), config.HINGLISH_MODEL)
 
     def _get_hinglish_model(self) -> Any:
         key = self.hinglish_key()
@@ -929,15 +987,16 @@ class AudioEngine:
         """Run the Hinglish model; returns kept segments (hallucinations dropped).
         These models write Roman Hinglish when decoding with language='en'."""
         model = self._get_hinglish_model()
+        fallback = beam >= 5          # dictation; previews/files stay single-pass
         kwargs: dict[str, Any] = dict(language="en", task="transcribe", beam_size=beam,
-                                      best_of=1, temperature=0.0,
+                                      best_of=5 if fallback else 1,
+                                      temperature=TEMPERATURE_FALLBACK if fallback else 0.0,
                                       condition_on_previous_text=False,
                                       no_speech_threshold=config.NO_SPEECH_THRESHOLD,
                                       log_prob_threshold=config.LOG_PROB_THRESHOLD,
                                       compression_ratio_threshold=2.4,
                                       vad_filter=True,
-                                      vad_parameters=dict(min_speech_duration_ms=200,
-                                                          speech_pad_ms=400))
+                                      vad_parameters=VAD_PARAMS)
         glossary = vocabulary_prompt()
         if glossary:
             kwargs["initial_prompt"] = glossary
@@ -945,14 +1004,22 @@ class AudioEngine:
         kept = []
         for sg in segs:
             t = sg.text.strip()
-            if not t or getattr(sg, "compression_ratio", 0) > 2.4:
+            if not t or t.lower().startswith("glossary"):
                 continue
-            if getattr(sg, "no_speech_prob", 0) > 0.6 and getattr(sg, "avg_logprob", 0) < -0.8:
+            # Drop only what is very likely invented: the model itself says "no
+            # speech" AND it is unsure. Quiet/whispered speech often has a high
+            # no_speech_prob but a decent log-prob — keep that.
+            if getattr(sg, "no_speech_prob", 0) > 0.9 and getattr(sg, "avg_logprob", 0) < -1.2:
                 continue
-            if re.search(r"\b(\w+(?:\s+\w+){0,2})(?:\s+\1){3,}\b", t, re.IGNORECASE):
-                continue
-            if t.lower().startswith("glossary"):
-                continue
+            # A repetition loop: keep the words, drop the loop (dropping the whole
+            # segment could lose 20+ seconds of real speech).
+            if _LOOP_RE.search(t):
+                t = _LOOP_RE.sub(r"\1", t)
+                try:
+                    import dataclasses
+                    sg = dataclasses.replace(sg, text=" " + t)
+                except Exception:
+                    pass
             kept.append(sg)
         return kept
 
@@ -1083,7 +1150,7 @@ class AudioEngine:
             condition_on_previous_text=False,
             repetition_penalty=1.15,
             vad_filter=True,
-            vad_parameters=dict(min_speech_duration_ms=200, speech_pad_ms=400)
+            vad_parameters=VAD_PARAMS,
         )
 
         # Combine segments (Whisper outputs Devanagari when lang='hi')
@@ -1117,6 +1184,7 @@ class AudioEngine:
             best_of=1,
             temperature=0.0,
             vad_filter=True,
+            vad_parameters=VAD_PARAMS,
         )
         prompt_parts = []
         if hinglish_prompt:

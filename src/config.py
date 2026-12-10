@@ -84,8 +84,8 @@ _DEFAULTS = {
     "CHANNELS": 1,
     "CHUNK_SIZE": 512,
     "HPF_CUTOFF": 100,
-    "NORMALIZATION_RMS": 0.15,
-    "DIGITAL_GAIN": 1.4,  # ~+3 dB boost (applied after RMS normalization)
+    "NORMALIZATION_RMS": 0.08,   # target loudness of the speech (≈ -22 dBFS)
+    "DIGITAL_GAIN": 1.0,  # extra boost after normalisation (1.0 = none; peaks are limited)
     "NO_SPEECH_THRESHOLD": 0.6,
     "LOG_PROB_THRESHOLD": -1.0,
     "MIN_AUDIO_DURATION": 1.0, # Minimum 1s audio to process

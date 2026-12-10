@@ -263,6 +263,28 @@ class BoloApp:
         if config.LIVE_PREVIEW and config.TRANSCRIPTION_ENGINE == 'whisper':
             threading.Thread(target=self._live_preview_loop, daemon=True).start()
 
+    # Speech below this reaches the model mostly as mic hiss even after boosting.
+    QUIET_MIC_DB = -45.0
+
+    def _mic_note(self) -> str:
+        lv = getattr(self.audio_engine, "last_input_level", {}) or {}
+        db = lv.get("speech_db")
+        if db is None:
+            return ""
+        word = "quiet" if db < self.QUIET_MIC_DB else ("good" if db < -6 else "too loud")
+        return f" · mic {word} ({db:.0f} dB)"
+
+    def _mic_too_quiet(self, force: bool = False) -> bool:
+        """True (at most every 10 min, unless force) when the last recording was very quiet."""
+        lv = getattr(self.audio_engine, "last_input_level", {}) or {}
+        if lv.get("speech_db", 0.0) >= self.QUIET_MIC_DB:
+            return False
+        now = time.time()
+        if not force and now - getattr(self, "_quiet_warned_at", 0.0) < 600:
+            return False
+        self._quiet_warned_at = now
+        return True
+
     def _prewarm_ai_for(self, hwnd: Optional[int]) -> None:
         """Start loading the local LLM while the user is still talking, if this
         app's Output Mode will use it (the model unloads after ~10 idle minutes)."""
@@ -326,11 +348,16 @@ class BoloApp:
                 self.injector.inject(text, target_hwnd=hwnd)
                 self._last_dictation = text
                 engine = self.audio_engine.last_engine or config.TRANSCRIPTION_ENGINE
-                info = f"{out.mode} mode · {engine} · AI: {out.ai}"
+                info = f"{out.mode} mode · {engine} · AI: {out.ai}{self._mic_note()}"
                 self._schedule_gui(lambda i=info: self.gui.set_last_info(i))
                 n = len(text.split())
-                self._schedule_gui(lambda n=n: self.overlay.show(
-                    "done", f"{n} word{'s' if n != 1 else ''}", hold_ms=1200))
+                if self._mic_too_quiet():
+                    self._schedule_gui(lambda: self.overlay.show(
+                        "info", "Mic is very quiet — raise its volume in Windows Sound settings",
+                        hold_ms=4000))
+                else:
+                    self._schedule_gui(lambda n=n: self.overlay.show(
+                        "done", f"{n} word{'s' if n != 1 else ''}", hold_ms=1200))
                 history.add_entry(text, self.audio_engine.last_raw_text or raw, self.current_language,
                                   app=out.app, engine=engine, mode=out.mode, steps=out.steps,
                                   seconds=self.audio_engine.last_audio_seconds)
@@ -339,7 +366,9 @@ class BoloApp:
                     self.injector.play_beep(1200, 100)
             else:
                 self._schedule_gui(lambda: self.tray.set_icon_state(recording=False))
-                self._schedule_gui(lambda: self.overlay.show("info", "No speech heard", hold_ms=1500))
+                msg = ("Mic is very quiet — raise its volume in Windows Sound settings"
+                       if self._mic_too_quiet(force=True) else "No speech heard")
+                self._schedule_gui(lambda m=msg: self.overlay.show("info", m, hold_ms=2500))
         except Exception as e:
             # CRITICAL: Log full traceback for debugging
             print(f"[ERROR] Processing error: {e}")
@@ -616,7 +645,7 @@ class BoloApp:
 
     def _ensure_hinglish_model(self, force_ui: bool = False) -> None:
         """Download (if needed) and load the selected Hinglish model in the background."""
-        key = self.audio_engine.hinglish_key()
+        key = self.audio_engine.preferred_hinglish_key()
         if key not in hinglish_models.MODELS:
             return
         if hinglish_models.is_downloaded(key):
@@ -630,7 +659,7 @@ class BoloApp:
         def done(ok):
             if ok:
                 try:
-                    self.audio_engine._get_hinglish_model()
+                    self.audio_engine._get_hinglish_model()   # swaps to the new model
                 except Exception as e:
                     print(f"[Hinglish] load failed: {e}")
                     ok = False
@@ -660,6 +689,8 @@ class BoloApp:
                     if key in hinglish_models.MODELS and hinglish_models.is_downloaded(key):
                         print(f"[Prewarm] Background: load Hinglish {key}...")
                         self.audio_engine._get_hinglish_model()
+                        if self.audio_engine.preferred_hinglish_key() != key:
+                            self._ensure_hinglish_model()   # fetch the better model
                     elif key in hinglish_models.MODELS:
                         self._ensure_hinglish_model()
                         if is_zero_stt_downloaded():

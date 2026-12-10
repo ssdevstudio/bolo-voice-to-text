@@ -68,6 +68,9 @@ ai = no
 
 _FILLERS = ["um", "umm", "uh", "uhh", "uh huh", "hmm", "hmmm", "erm", "er", "ah"]
 _DUP_RE = re.compile(r"\b(\w+)(\s+\1\b)+", re.IGNORECASE)
+# Indian languages repeat words on purpose ("kya kya", "kabhi kabhi", "dheere dheere",
+# "nahi nahi nahi"), so there only a run of 4+ — a speech-model loop — is collapsed.
+_LOOP_RE = re.compile(r"\b(\w+)(\s+\1\b){3,}", re.IGNORECASE)
 
 
 @dataclass
@@ -194,8 +197,11 @@ def remove_fillers(text: str) -> str:
     return text_output.apply_rules(text, _FILLER_RULES)
 
 
-def dedupe_words(text: str) -> str:
-    return _DUP_RE.sub(r"\1", text)
+def dedupe_words(text: str, language: str | None = None) -> str:
+    lang = (language or config.DEFAULT_LANGUAGE or "").lower()
+    if lang.startswith("en"):
+        return _DUP_RE.sub(r"\1", text)
+    return _LOOP_RE.sub(r"\1", text)
 
 
 def run_script(cmd: str, text: str, timeout: float = 5.0) -> str:

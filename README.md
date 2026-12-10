@@ -93,7 +93,7 @@ need to convert a new STT model.
 | Text replacements | `phrase => output` rules (case-insensitive, whole words, longest match wins; empty output deletes fillers like "um") |
 | Languages         | Hinglish, English (India), Hindi, Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam, Odia, Punjabi |
 | Engines           | Google Speech (cloud) and Whisper / Hinglish models (local)       |
-| Hinglish models   | Oriserve *Hindi2Hinglish* Whisper fine-tunes (Apache-2.0): **Apex** (default on GPU, 814 MB), **Swift** (CPU, 76 MB), **Prime** (max accuracy, 1.5 GB). Write Roman Hinglish directly; downloaded on first use, pinned to a commit and SHA-256 checked |
+| Hinglish models   | Oriserve *Hindi2Hinglish* Whisper fine-tunes (Apache-2.0): **Prime** (default on 6 GB+ GPUs, max accuracy, 1.5 GB), **Apex** (smaller GPUs, 814 MB), **Swift** (CPU, 76 MB). Write Roman Hinglish directly; downloaded on first use, pinned to a commit and SHA-256 checked |
 | Injection         | Clipboard paste (multi-line / unicode) or direct keystroke type  |
 | Spoken commands   | "comma", "full stop", "new line", "question mark" etc.           |
 | GUI               | customtkinter app: dashboard with usage stats (words today / this week, minutes saved, day streak) and recent dictations; tabbed Settings (General · Speech · Words & AI · Audio · Advanced · About) |
@@ -117,6 +117,25 @@ error rate after spelling normalisation:
 | Swift            | 3.6%  | 17.3%       | 38.1%       | 0.2 s       |
 | **Apex**         | 3.6%  | 11.3%       | 27.4%       | 0.45 s      |
 | Prime            | 2.4%  | 8.3%        | 25.0%       | 1.05 s      |
+
+**Quiet and whispered speech.** Bolo normalises the loudness of the *speech*
+(not the pauses), limits peaks instead of saturating them, and uses a gentler
+speech detector (Silero threshold 0.3) with a retry when a segment decodes badly.
+Same 16 clips through the full pipeline:
+
+| Model, pipeline | Normal | Quiet (−20 dB) | Whispered | Loud | Long, fading out |
+|---|---|---|---|---|---|
+| Apex, before   | 2.4% | 16.7% | 8.3% | 1.2% | 4.8% |
+| Apex, now      | 0.6% | 13.7% | 6.5% | 1.2% | 4.8% |
+| **Prime, now** | 0.0% | 10.7% | 3.6% | 0.0% | 6.5% |
+
+No text was produced on any of 11 noise-only clips (hiss, fan hum, typing).
+*Auto* therefore picks **Prime on GPUs with 6 GB or more** (~2 GB of VRAM, a 30 s
+dictation takes ~3.7 s on an RTX 4050), Apex on smaller GPUs and Swift on CPU;
+an already-downloaded model is used while the preferred one downloads. If the
+mic is very quiet (speech under −45 dBFS) Bolo says so, since no software boost
+recovers speech buried in mic hiss. Repeated words that are part of Hindi
+("kya kya", "kabhi kabhi") are no longer removed by the de-duplicate step.
 
 Pick the model in *Settings → Hinglish Model*. The dashboard shows which engine
 and Output Mode handled the last dictation and whether the local AI ran.

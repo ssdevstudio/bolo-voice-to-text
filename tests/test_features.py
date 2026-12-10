@@ -111,17 +111,27 @@ def test_modes_parse_and_match():
 
 def test_builtin_steps_and_pipeline():
     assert modes.remove_fillers("Um, I uh think so.") == "I think so."
-    assert modes.dedupe_words("the the build passed passed") == "the build passed"
+    assert modes.dedupe_words("the the build passed passed", "en-US") == "the build passed"
+    # Hinglish/Hindi reduplication is meaningful — keep it; only loops go
+    assert modes.dedupe_words("kya kya hua, kabhi kabhi nahi nahi nahi", "xx-HI") == \
+        "kya kya hua, kabhi kabhi nahi nahi nahi"
+    assert modes.dedupe_words("haan haan haan haan haan theek", "xx-HI") == "haan theek"
     py = sys.executable.replace("\\", "/")
     out = modes.run_script(f'"{py}" -c "import sys;print(sys.stdin.read().upper())"', "hello")
     assert out == "HELLO", out
     assert modes.run_script("exit 3", "keep") == "keep"
     text_output.save_replacements([("mera email", "me@example.com")])
     text_output.save_vocabulary(["GitHub"])
-    res = modes.process("um mera email github pe daal do do", None, ai_enabled=False)
+    old_lang = config.DEFAULT_LANGUAGE
+    config.DEFAULT_LANGUAGE = "en-IN"
+    res = modes.process("um mera email github pe daal the the", None, ai_enabled=False)
     assert res.mode == "Default"
-    assert res.text == "um me@example.com GitHub pe daal do", res.text  # Default: no filler removal, dedupe on
+    assert res.text == "um me@example.com GitHub pe daal the", res.text  # Default: no filler removal, dedupe on
     assert res.steps == ["replacements", "dedupe"], res.steps
+    config.DEFAULT_LANGUAGE = "xx-HI"
+    res = modes.process("kya kya bola", None, ai_enabled=False)
+    assert res.text == "kya kya bola" and "dedupe" not in res.steps, res
+    config.DEFAULT_LANGUAGE = old_lang
     text_output.save_replacements([])
     text_output.save_vocabulary([])
     print("test_builtin_steps_and_pipeline: PASS")
@@ -272,6 +282,17 @@ def test_hinglish_models():
     assert H.resolve("auto", True) == "apex" and H.resolve("auto", False) == "swift"
     assert H.resolve("prime", False) == "prime" and H.resolve("zero-stt", True) == "zero-stt"
     assert H.resolve("bogus", True) == "apex"
+    assert H.resolve("auto", True, 6.0) == "prime" and H.resolve("auto", True, 4.0) == "apex"
+    # Under Auto a downloaded model stands in while the preferred one downloads
+    real_dl = H.is_downloaded
+    H.is_downloaded = lambda k: k == "apex"
+    try:
+        assert H.usable("prime", "auto") == "apex"
+        assert H.usable("prime", "prime") == "prime"      # explicit choice: no substitute
+        assert H.usable("apex", "auto") == "apex"
+    finally:
+        H.is_downloaded = real_dl
+    assert H.casual_spelling("sirph kuchh achchhe se") == "sirf kuch acche se"
     for m in H.MODELS.values():   # every download is pinned to a commit and a checksum
         assert len(m.revision) == 40 and len(m.model_sha256) == 64
     assert set(H.CHOICES) == config._SETTING_CHOICES["HINGLISH_MODEL"]
@@ -327,6 +348,30 @@ def test_ai_outcome_reported():
     print("test_ai_outcome_reported: PASS")
 
 
+def test_audio_front_end():
+    import numpy as np
+    from src import audio_engine as AE
+    rng = np.random.default_rng(0)
+    t = np.arange(32000) / 16000
+    speech = (np.sin(2 * np.pi * 220 * t) * (np.sin(2 * np.pi * 3 * t) > 0)).astype(np.float32)
+
+    def raw(level, noise=0.001):
+        a = speech * level + rng.normal(0, noise, len(speech)).astype(np.float32)
+        return (np.clip(a, -1, 1) * 32767).astype(np.int16).tobytes()
+    quiet, normal = AE.input_level(raw(0.005)), AE.input_level(raw(0.3))
+    assert quiet["speech_db"] < -45 < normal["speech_db"], (quiet, normal)
+    assert normal["noise_db"] < normal["speech_db"] - 20
+    eng = AE.AudioEngine.__new__(AE.AudioEngine)
+    # A quiet voice and a normal one reach the model at about the same loudness, unclipped
+    q = eng._preprocess_audio(raw(0.005), 16000, for_whisper=True)
+    n = eng._preprocess_audio(raw(0.3), 16000, for_whisper=True)
+    rq, rn = AE._voiced_rms(q), AE._voiced_rms(n)
+    assert 0.5 < rq / rn < 2.0, (rq, rn)
+    assert np.abs(n).max() <= 0.951 and np.abs(q).max() <= 0.951
+    assert AE._LOOP_RE.sub(r"\1", "theek hai theek hai theek hai theek hai chalo") == "theek hai chalo"
+    print("test_audio_front_end: PASS")
+
+
 def test_lifetime_stats():
     st0 = history.stats()
     history.add_entry("ek do teen chaar paanch", "", "xx-HI", app="notepad.exe", seconds=2.0)
@@ -351,4 +396,5 @@ if __name__ == "__main__":
     test_hinglish_models()
     test_ai_outcome_reported()
     test_lifetime_stats()
+    test_audio_front_end()
     print("All feature tests passed.")
