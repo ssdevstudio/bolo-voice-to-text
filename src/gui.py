@@ -8,7 +8,7 @@ import customtkinter as ctk
 import pyperclip
 from PIL import Image, ImageDraw
 
-from . import config, history, meeting_store, modes, text_output
+from . import config, hinglish_models, history, meeting_store, modes, text_output
 from .audio_engine import is_whisper_model_downloaded
 from .utils import set_run_on_startup
 
@@ -323,6 +323,13 @@ class BildGUI(ctk.CTk):
         if getattr(self, "_active_idx", -1) == 1:
             self.refresh_history()
 
+    def set_last_info(self, text: str) -> None:
+        """'Default mode · hinglish-apex · AI: off in Default mode' under the mic."""
+        try:
+            self.last_info_lbl.configure(text="Last: " + text)
+        except Exception:
+            pass
+
     def set_live_text(self, text: str) -> None:
         self.live_lbl.configure(text=(text if len(text) < 160 else "…" + text[-159:]))
 
@@ -377,6 +384,9 @@ class BildGUI(ctk.CTk):
         self.live_lbl = ctk.CTkLabel(box, text="", font=_f(12), text_color=TXT,
                                      wraplength=460, justify="center")
         self.live_lbl.pack(pady=(6, 0))
+        self.last_info_lbl = ctk.CTkLabel(box, text="", font=_f(10), text_color=MUT,
+                                          wraplength=460, justify="center")
+        self.last_info_lbl.pack(pady=(2, 0))
 
         self.waveform = WaveformCanvas(box, width=260, height=40, bg=BG)
         self.waveform.pack(pady=(10,24))
@@ -663,8 +673,26 @@ class BildGUI(ctk.CTk):
         self._toggle_whisper_ui(config.TRANSCRIPTION_ENGINE)
 
         # ── Hinglish model card ─────────────────────────────────────────
-        c3b = grp("HINGLISH MODEL (Zero-STT)")
-        row(c3b, "Specialized Hinglish ASR", "Optimized model for Hindi-English code-switching. Used automatically when language is Hinglish + Whisper engine.", last=True)
+        c3b = grp("HINGLISH MODEL")
+        r_hm = row(c3b, "Hinglish Speech Model",
+                   "Used when language is Hinglish and engine is Whisper. Writes Roman Hinglish "
+                   "directly (\"Kal ki meeting mein…\"). Runs on this PC.")
+        self._hinglish_labels = dict(hinglish_models.CHOICES)
+        self.hinglish_option = opt(r_hm, list(self._hinglish_labels.values()), self.change_hinglish_model,
+                                   self._hinglish_labels.get(config.HINGLISH_MODEL, self._hinglish_labels["auto"]),
+                                   w=270)
+        hdl = ctk.CTkFrame(c3b, fg_color="transparent")
+        hdl.pack(fill="x", padx=18, pady=(0, 8))
+        self.hinglish_btn = ctk.CTkButton(hdl, text="Download", width=140,
+            fg_color=ACC, hover_color=ACC2, text_color="white",
+            corner_radius=8, font=_f(11), height=28, command=self.download_hinglish)
+        self.hinglish_btn.pack(side="left")
+        self.hinglish_status = ctk.CTkLabel(hdl, text="", font=_f(10), text_color=MUT,
+                                            wraplength=400, justify="left")
+        self.hinglish_status.pack(side="left", padx=10)
+        self.refresh_hinglish_button()
+        ctk.CTkLabel(c3b, text="Old Zero-STT model (fallback while the new model downloads):",
+                     font=_f(10), text_color=MUT).pack(anchor="w", padx=18)
         zdl = ctk.CTkFrame(c3b, fg_color="transparent")
         zdl.pack(fill="x", padx=18, pady=(0, 14))
         self.zero_stt_btn = ctk.CTkButton(zdl, text="Download", width=140,
@@ -732,6 +760,10 @@ class BildGUI(ctk.CTk):
                       corner_radius=8, font=_f(11), command=self.test_ai).pack(side="left")
         self.ai_status = ctk.CTkLabel(aib, text="", font=_f(10), text_color=MUT, wraplength=440, justify="left")
         self.ai_status.pack(side="left", padx=10)
+        self.ai_modes_lbl = ctk.CTkLabel(c_ai, text="", font=_f(10), text_color=MUT,
+                                         wraplength=520, justify="left")
+        self.ai_modes_lbl.pack(anchor="w", padx=18, pady=(0, 12))
+        self.refresh_ai_modes_hint()
 
         # ── Audio card ──────────────────────────────────────────────────
         c4 = grp("AUDIO QUALITY")
@@ -962,6 +994,7 @@ class BildGUI(ctk.CTk):
             if err:
                 messagebox.showerror("Output Modes", err)
                 return False
+            self.refresh_ai_modes_hint()
             return True
         self._open_text_editor(
             "Output Modes",
@@ -1173,6 +1206,76 @@ class BildGUI(ctk.CTk):
         if not config.save_setting("SPOKEN_COMMANDS", v):
             self._flash_save_error("SPOKEN_COMMANDS", self.spoken_cmd_switch, v)
 
+    # ── Hinglish model ────────────────────────────────────────────────
+    def change_hinglish_model(self, label: str) -> None:
+        key = next((k for k, v in self._hinglish_labels.items() if v == label), "auto")
+        if not config.save_setting("HINGLISH_MODEL", key):
+            return
+        self.refresh_hinglish_button()
+        self.on_settings_change("hinglish_model", key)
+
+    def _hinglish_target(self) -> str:
+        app = getattr(self, "app", None)
+        eng = getattr(app, "audio_engine", None)
+        if eng is not None:
+            return eng.hinglish_key()
+        return hinglish_models.resolve(config.HINGLISH_MODEL, False)
+
+    def refresh_hinglish_button(self) -> None:
+        try:
+            key = self._hinglish_target()
+            m = hinglish_models.MODELS.get(key)
+            if m is None:
+                self.hinglish_btn.configure(text="Not needed", state="disabled", fg_color=CRD2, text_color=MUT)
+                self.hinglish_status.configure(text="Using the old Zero-STT model.")
+            elif hinglish_models.is_downloaded(key):
+                self.hinglish_btn.configure(text="✓ Ready", state="disabled", fg_color=CRD2, text_color=MUT)
+                self.hinglish_status.configure(text=f"{m.label} · {m.description}")
+            elif hinglish_models.is_downloading(key):
+                self.hinglish_btn.configure(text="Downloading…", state="disabled", fg_color="#666666")
+            else:
+                self.hinglish_btn.configure(text=f"Download {m.size_mb} MB", state="normal",
+                                            fg_color=ACC, text_color="white")
+                self.hinglish_status.configure(text=f"{m.label} · {m.description}")
+        except Exception:
+            pass
+
+    def download_hinglish(self) -> None:
+        self.hinglish_btn.configure(text="Downloading…", state="disabled", fg_color="#666666")
+        self.on_settings_change("download_hinglish", None)
+
+    def on_hinglish_progress(self, mb: float, status: str) -> None:
+        try:
+            self.hinglish_btn.configure(text=f"{mb:.0f} MB", state="disabled", fg_color="#666666")
+            self.hinglish_status.configure(text=status, text_color=MUT)
+        except Exception:
+            pass
+
+    def on_hinglish_complete(self, ok: bool) -> None:
+        try:
+            if not ok:
+                self.hinglish_status.configure(text="Download failed — check your internet and try again.",
+                                               text_color=ERROR)
+            self.refresh_hinglish_button()
+            if ok:
+                self.hinglish_status.configure(text_color=SUCCESS)
+                self.after(4000, lambda: self.hinglish_status.configure(text_color=MUT))
+        except Exception:
+            pass
+
+    def refresh_ai_modes_hint(self) -> None:
+        try:
+            names = modes.modes_using_ai()
+            if names:
+                txt = ("AI runs only in these Output Modes: " + ", ".join(names)
+                       + ". Other apps get the text straight from the speech model. "
+                       "Change this under Output Modes (ai = yes).")
+            else:
+                txt = "No Output Mode has ai = yes, so AI never runs. Edit Output Modes to turn it on."
+            self.ai_modes_lbl.configure(text=txt)
+        except Exception:
+            pass
+
     def download_zero_stt(self) -> None:
         """Trigger zero-stt download via main app callback."""
         if getattr(self, '_zero_stt_downloading', False):
@@ -1225,6 +1328,8 @@ class BildGUI(ctk.CTk):
             (sw_.select if val else sw_.deselect)()
         self.mic_option.set("Windows default")
         self.ai_model_option.set("Auto (smallest)")
+        self.hinglish_option.set(self._hinglish_labels.get(config.HINGLISH_MODEL, self._hinglish_labels["auto"]))
+        self.refresh_hinglish_button()
         for ev, val in (("double_tap", config.DOUBLE_TAP_LOCK), ("annotate", config.ANNOTATE_ENABLED),
                         ("ai", config.AI_ENABLED), ("api", config.API_ENABLED), ("mic", "")):
             self.on_settings_change(ev, val)

@@ -217,6 +217,7 @@ class OutputResult:
     mode: str
     steps: list[str]
     app: str
+    ai: str = ""   # what happened with AI rewrite, in words (shown on the dashboard)
 
 
 def process(text: str, hwnd: int | None = None, ai_enabled: bool | None = None) -> OutputResult:
@@ -248,10 +249,19 @@ def process(text: str, hwnd: int | None = None, ai_enabled: bool | None = None) 
             steps.append("script")
         out = new
     use_ai = config.AI_ENABLED if ai_enabled is None else ai_enabled
-    if use_ai and mode.ai:
+    if not mode.ai:
+        ai = f"off in {mode.name} mode"
+    elif not use_ai:
+        ai = "off (AI Rewrite switch)"
+    else:
         from .ai_rewrite import REWRITER
         new = REWRITER.rewrite(out, mode.ai_prompt, text_output.load_vocabulary())
+        ai = REWRITER.last_outcome or "used"
         if new != out:
             steps.append("ai")
         out = new
-    return OutputResult(out, mode.name, steps, exe)
+    return OutputResult(out, mode.name, steps, exe, ai)
+
+
+def modes_using_ai() -> list[str]:
+    return [m.name for m in load_modes() if m.ai]

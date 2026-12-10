@@ -53,6 +53,7 @@ a = Analysis(
         'PIL.ImageTk',
         'src.onboarding',
         'src.annotate',
+        'src.hinglish_models',
         'src.local_api',
         'src.updates',
         'src.mcp_server',

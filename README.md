@@ -3,7 +3,7 @@
 Bolo is a Windows desktop app that lets you dictate text directly into any
 focused input field using your voice. It supports **12 Indian languages plus
 Hinglish** (Hindi–English code-switching) and runs both **cloud STT** (Google
-Speech) and **local STT** (Whisper / Zero-STT-Hinglish, GPU-accelerated).
+Speech) and **local STT** (Whisper / dedicated Hinglish models, GPU-accelerated).
 
 Hold a key. Speak. Release. Your words land where the cursor is.
 
@@ -81,7 +81,8 @@ install `requirements-convert.txt` only if you need to convert a new STT model).
 | Vocabulary        | Names/terms list — fed to Whisper as a prompt, and their spelling/casing is fixed in every engine's output |
 | Text replacements | `phrase => output` rules (case-insensitive, whole words, longest match wins; empty output deletes fillers like "um") |
 | Languages         | Hinglish, English (India), Hindi, Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam, Odia, Punjabi |
-| Engines           | Google Speech (cloud) and Whisper / Zero-STT-Hinglish (local)    |
+| Engines           | Google Speech (cloud) and Whisper / Hinglish models (local)       |
+| Hinglish models   | Oriserve *Hindi2Hinglish* Whisper fine-tunes (Apache-2.0): **Apex** (default on GPU, 814 MB), **Swift** (CPU, 76 MB), **Prime** (max accuracy, 1.5 GB). Write Roman Hinglish directly; downloaded on first use, pinned to a commit and SHA-256 checked |
 | Injection         | Clipboard paste (multi-line / unicode) or direct keystroke type  |
 | Spoken commands   | "comma", "full stop", "new line", "question mark" etc.           |
 | GUI               | Modern customtkinter dashboard + pystray tray                    |
@@ -91,6 +92,21 @@ install `requirements-convert.txt` only if you need to convert a new STT model).
 | Auto-startup      | Optional Windows Run-on-Startup registry entry                    |
 
 ---
+
+## Hinglish accuracy
+
+Local benchmark on 16 Hindi/Hinglish clips (two Windows voices, RTX 4050), word
+error rate after spelling normalisation:
+
+| Model            | Clean | Light noise | Heavy noise | Time / clip |
+|------------------|-------|-------------|-------------|-------------|
+| Zero-STT (old)   | 15.5% | 33.3%       | 50.0%       | 1.3 s       |
+| Swift            | 3.6%  | 17.3%       | 38.1%       | 0.2 s       |
+| **Apex**         | 3.6%  | 11.3%       | 27.4%       | 0.45 s      |
+| Prime            | 2.4%  | 8.3%        | 25.0%       | 1.05 s      |
+
+Pick the model in *Settings → Hinglish Model*. The dashboard shows which engine
+and Output Mode handled the last dictation and whether the local AI ran.
 
 ## Command line, local API and MCP
 
@@ -123,6 +139,7 @@ src/
   hotkey_monitor.py  # keyboard hook, HWND capture for accurate injection
   injector.py        # focus restore + clipboard paste / direct keystroke fallback
   text_output.py     # vocabulary + text replacements (ported from Hex's design)
+  hinglish_models.py # Apex / Swift / Prime Hinglish models: pinned download + casual spelling
   modes.py           # per-app Output Modes pipeline (fillers, dedupe, script, AI)
   ai_rewrite.py      # local LLM rewrite via LM Studio / Ollama (loopback only)
   history.py         # rich history entries (raw, final, app, engine, mode)

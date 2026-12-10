@@ -21,7 +21,7 @@ from src.hotkey_monitor import HotkeyMonitor
 from src.tray_icon import TrayIcon
 from src.gui import start_gui
 from src.utils import setup_logging, purge_old_history
-from src import history, modes
+from src import hinglish_models, history, modes
 from src.ai_rewrite import REWRITER
 from src.meetings import MeetingRecorder
 from src.onboarding import maybe_show as maybe_show_onboarding
@@ -148,6 +148,8 @@ class BoloApp:
     def on_settings_change(self, key: str, value: Any) -> None:
         if key == 'language':
             self.set_language(value)
+            if value == 'xx-HI' and config.TRANSCRIPTION_ENGINE == 'whisper':
+                self._ensure_hinglish_model()
         elif key == 'hotkey':
             self.monitor.update_key(value)
         elif key == 'shortcut_mode':
@@ -178,6 +180,8 @@ class BoloApp:
             # so invalidate it unconditionally (it's lazy-loaded and cheap to skip).
             self.audio_engine.reload_whisper_model()
             self.audio_engine.reload_zero_stt_model()
+            if value == 'whisper' and self.current_language == 'xx-HI':
+                self._ensure_hinglish_model()
         elif key == 'model':
             print(f"Model changed to: {value}")
             self.audio_engine.reload_whisper_model()
@@ -186,6 +190,11 @@ class BoloApp:
                 result = self.audio_engine.download_model_now(progress_cb=self.gui.on_download_progress)
                 self._schedule_gui(lambda r=result: self._on_download_complete(r))
             threading.Thread(target=_do_download, daemon=True).start()
+        elif key == 'hinglish_model':
+            self.audio_engine.reload_hinglish_model()
+            self._ensure_hinglish_model()
+        elif key == 'download_hinglish':
+            self._ensure_hinglish_model(force_ui=True)
         elif key == 'download_zero_stt':
             def _do_zero():
                 result = self.audio_engine.download_zero_stt_now(progress_cb=self.gui.on_zero_stt_progress)
@@ -290,12 +299,12 @@ class BoloApp:
                 text = ""
             self._schedule_gui(lambda: self.gui.set_listening_state("idle"))
             if text:
-                print(f"Transcription: {text}  [mode={out.mode} app={out.app} steps={out.steps}]")
+                print(f"Transcription: {text}  [mode={out.mode} app={out.app} steps={out.steps} ai={out.ai}]")
                 self.injector.inject(text, target_hwnd=hwnd)
                 self._last_dictation = text
-                engine = config.TRANSCRIPTION_ENGINE
-                if engine == 'whisper':
-                    engine = 'zero-stt' if self.current_language == 'xx-HI' else f"whisper {config.WHISPER_MODEL}"
+                engine = self.audio_engine.last_engine or config.TRANSCRIPTION_ENGINE
+                info = f"{out.mode} mode · {engine} · AI: {out.ai}"
+                self._schedule_gui(lambda i=info: self.gui.set_last_info(i))
                 history.add_entry(text, self.audio_engine.last_raw_text or raw, self.current_language,
                                   app=out.app, engine=engine, mode=out.mode, steps=out.steps,
                                   seconds=self.audio_engine.last_audio_seconds)
@@ -492,7 +501,7 @@ class BoloApp:
         self.monitor.start()
         if config.API_ENABLED:
             self._set_api(True)
-        if config.AI_ENABLED:
+        if config.AI_ENABLED and modes.modes_using_ai():
             threading.Thread(target=REWRITER.warm, daemon=True).start()
         if config.CHECK_UPDATES:
             self.gui.after(5000, self._check_updates)
@@ -577,6 +586,31 @@ class BoloApp:
     def show_window(self) -> None:
         self.gui.show_window()
 
+    def _ensure_hinglish_model(self, force_ui: bool = False) -> None:
+        """Download (if needed) and load the selected Hinglish model in the background."""
+        key = self.audio_engine.hinglish_key()
+        if key not in hinglish_models.MODELS:
+            return
+        if hinglish_models.is_downloaded(key):
+            threading.Thread(target=self.audio_engine._get_hinglish_model, daemon=True).start()
+            self._schedule_gui(lambda: self.gui.on_hinglish_complete(True))
+            return
+
+        def progress(mb, status):
+            self._schedule_gui(lambda: self.gui.on_hinglish_progress(mb, status))
+
+        def done(ok):
+            if ok:
+                try:
+                    self.audio_engine._get_hinglish_model()
+                except Exception as e:
+                    print(f"[Hinglish] load failed: {e}")
+                    ok = False
+            self._schedule_gui(lambda: self.gui.on_hinglish_complete(ok))
+
+        print(f"[Hinglish] Downloading {key} model in the background...")
+        hinglish_models.download_in_background(key, progress, done)
+
     def _prewarm_model(self) -> None:
         """Prewarm local model in background (downloaded models only)."""
         import threading
@@ -589,11 +623,20 @@ class BoloApp:
             if engine != 'whisper' and engine != 'google':
                 return
 
-            # For Hinglish: prewarm Zero-STT if available, otherwise Whisper fallback
+            # For Hinglish: prewarm the dedicated Hinglish model (downloading it
+            # first if needed); Zero-STT / Whisper are the fallbacks meanwhile.
             if is_hinglish:
                 if engine == 'whisper':
                     from src.audio_engine import is_zero_stt_downloaded, is_whisper_model_downloaded
-                    if is_zero_stt_downloaded():
+                    key = self.audio_engine.hinglish_key()
+                    if key in hinglish_models.MODELS and hinglish_models.is_downloaded(key):
+                        print(f"[Prewarm] Background: load Hinglish {key}...")
+                        self.audio_engine._get_hinglish_model()
+                    elif key in hinglish_models.MODELS:
+                        self._ensure_hinglish_model()
+                        if is_zero_stt_downloaded():
+                            self.audio_engine._get_zero_stt_model()
+                    elif is_zero_stt_downloaded():
                         print("[Prewarm] Background: load zero-stt...")
                         self.audio_engine._get_zero_stt_model()
                     elif is_whisper_model_downloaded(config.WHISPER_MODEL):

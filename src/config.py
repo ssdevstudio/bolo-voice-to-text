@@ -109,10 +109,12 @@ _DEFAULTS = {
     "API_ENABLED": True,            # Token-protected local API on 127.0.0.1 (used by bolo-cli)
     "API_PORT": 47821,
     "CHECK_UPDATES": True,          # Ask GitHub once a day whether a newer Bolo release exists
+    "HINGLISH_MODEL": "auto",       # auto | apex | swift | prime | zero-stt (see src/hinglish_models.py)
 }
 
 # Settings that only accept a fixed set of string values
 _SETTING_CHOICES = {
+    "HINGLISH_MODEL": {"auto", "apex", "swift", "prime", "zero-stt"},
     "SHORTCUT_MODE": {"hold", "toggle"},
 }
 
@@ -200,6 +202,7 @@ _SETTING_TYPES = {
     "API_ENABLED": bool,
     "API_PORT": int,
     "CHECK_UPDATES": bool,
+    "HINGLISH_MODEL": str,
 }
 
 # Apply defaults initially
@@ -244,6 +247,7 @@ ANNOTATE_ENABLED = _DEFAULTS["ANNOTATE_ENABLED"]
 API_ENABLED = _DEFAULTS["API_ENABLED"]
 API_PORT = _DEFAULTS["API_PORT"]
 CHECK_UPDATES = _DEFAULTS["CHECK_UPDATES"]
+HINGLISH_MODEL = _DEFAULTS["HINGLISH_MODEL"]
 
 SETTINGS_FILE = "settings.json"
 HISTORY_FILE = "history.json"

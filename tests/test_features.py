@@ -23,7 +23,18 @@ TMP = tempfile.mkdtemp(prefix="bolo_test_")
 config._get_user_data_dir = lambda: TMP  # isolate all files
 config._get_history_path = lambda: os.path.join(TMP, "history.json")
 
-from src import ai_rewrite, history, mcp_server, meeting_store, modes, text_output, updates  # noqa: E402
+config.ZERO_STT_CACHE_DIR = os.path.join(TMP, "models")
+
+from src import (  # noqa: E402
+    ai_rewrite,
+    hinglish_models,
+    history,
+    mcp_server,
+    meeting_store,
+    modes,
+    text_output,
+    updates,
+)
 
 
 # ── fake OpenAI-compatible server ─────────────────────────────────────────
@@ -256,6 +267,61 @@ def test_update_version_compare():
     print("test_update_version_compare: PASS")
 
 
+def test_hinglish_models():
+    H = hinglish_models
+    assert H.resolve("auto", True) == "apex" and H.resolve("auto", False) == "swift"
+    assert H.resolve("prime", False) == "prime" and H.resolve("zero-stt", True) == "zero-stt"
+    assert H.resolve("bogus", True) == "apex"
+    for m in H.MODELS.values():   # every download is pinned to a commit and a checksum
+        assert len(m.revision) == 40 and len(m.model_sha256) == 64
+    assert set(H.CHOICES) == config._SETTING_CHOICES["HINGLISH_MODEL"]
+    assert H.casual_spelling("Yah video proper hona chaahie. Mainne Tumhen bola.") == \
+        "Ye video proper hona chahiye. Maine Tumhe bola."
+    assert H.casual_spelling("Do not lie, kar die") == "Do not lie, kar diye"   # English 'lie' kept
+    assert H.casual_spelling("Meeting Friday ko hai") == "Meeting Friday ko hai"
+
+    # Downloader: right bytes → installed with a marker; wrong bytes → rejected, nothing left behind.
+    import hashlib
+
+    import requests
+    payload = b"fake-model-weights"
+    real = H.MODELS["swift"]
+    H.MODELS["swift"] = H.HinglishModel(**{**real.__dict__, "model_sha256": hashlib.sha256(payload).hexdigest()})
+
+    class Resp:
+        def __init__(self, body): self.body = body
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def raise_for_status(self): pass
+        def iter_content(self, chunk_size=1): yield self.body
+
+    urls = []
+    orig_get = requests.get
+    requests.get = lambda url, **kw: (urls.append(url), Resp(payload))[1]
+    try:
+        assert not H.is_downloaded("swift")
+        assert H.download("swift")
+        assert H.is_downloaded("swift")
+        assert all(real.revision in u for u in urls)          # pinned revision used
+        H.MODELS["apex"], real_apex = H.HinglishModel(**{**H.MODELS["apex"].__dict__}), H.MODELS["apex"]
+        assert not H.download("apex")                          # checksum mismatch
+        assert not H.is_downloaded("apex") and not os.path.exists(H.model_dir("apex") + ".part")
+        H.MODELS["apex"] = real_apex
+    finally:
+        requests.get = orig_get
+        H.MODELS["swift"] = real
+    print("test_hinglish_models: PASS")
+
+
+def test_ai_outcome_reported():
+    from src.modes import OutputResult  # noqa: F401
+    config.AI_ENABLED = False
+    out = modes.process("hello there", None)
+    assert out.ai.startswith("off"), out.ai
+    assert modes.modes_using_ai() == ["Email"]
+    print("test_ai_outcome_reported: PASS")
+
+
 if __name__ == "__main__":
     test_ai_rewrite_local_only()
     test_modes_parse_and_match()
@@ -265,4 +331,6 @@ if __name__ == "__main__":
     test_mcp_server()
     test_local_api()
     test_update_version_compare()
+    test_hinglish_models()
+    test_ai_outcome_reported()
     print("All feature tests passed.")

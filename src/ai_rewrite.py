@@ -134,7 +134,9 @@ def chat(ep: Endpoint, model: str, system: str, user: str, timeout: float,
     if ep.kind == "ollama":
         data = _post_json(ep.url + "/api/chat", {
             "model": model, "messages": msgs, "stream": False, "think": False,
-            "keep_alive": "30m", "options": {"temperature": 0.2, "num_predict": max_tokens},
+            # Short keep-alive + small context: the speech model shares the GPU.
+            "keep_alive": "10m",
+            "options": {"temperature": 0.2, "num_predict": max_tokens, "num_ctx": 4096},
         }, timeout)
         return _strip(data.get("message", {}).get("content", ""))
     data = _post_json(ep.url + "/v1/chat/completions", {
@@ -152,6 +154,7 @@ class Rewriter:
         self._ep: Endpoint | None = None
         self._model: str | None = None
         self.last_status = "Not checked yet"
+        self.last_outcome = ""
 
     def reset(self) -> None:
         with self._lock:
@@ -187,11 +190,13 @@ class Rewriter:
 
     def rewrite(self, text: str, instruction: str = "", vocabulary: list[str] | None = None,
                 timeout: float | None = None) -> str:
+        self.last_outcome = ""
         if not text.strip():
             return text
         r = self.resolve()
         if not r:
             print(f"[AI] Skipped: {self.last_status}")
+            self.last_outcome = f"skipped — {self.last_status}"
             return text
         ep, model = r
         system = BASE_PROMPT + "\n\nInstruction: " + (instruction.strip() or DEFAULT_INSTRUCTION)
@@ -202,11 +207,15 @@ class Rewriter:
                        max_tokens=max(256, len(text) * 2))
         except (urllib.error.URLError, TimeoutError, OSError, KeyError, ValueError) as e:
             print(f"[AI] Rewrite failed ({e}); pasting original text")
+            self.last_outcome = "timed out" if "timed out" in str(e).lower() else "failed"
             self.reset()
             return text
         if not out or len(out) > max(400, len(text) * 4):
             print("[AI] Rewrite looked wrong (empty/too long); pasting original text")
+            self.last_outcome = "rejected odd output"
             return text
+        self.last_outcome = "rewritten" if out != text else "no change needed"
+        print(f"[AI] {model}: {self.last_outcome}")
         return out
 
 

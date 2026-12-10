@@ -14,6 +14,7 @@ from indic_transliteration.sanscript import transliterate
 from typing import Any, Optional, Callable
 
 from . import config
+from . import hinglish_models
 from .text_output import vocabulary_prompt
 
 # ─── Hinglish Data: loaded from external JSON ────────────────────────────
@@ -149,6 +150,9 @@ class AudioEngine:
 
         self._whisper_model: Optional[Any] = None
         self._zero_stt_model: Optional[Any] = None
+        self._hinglish_model: Optional[Any] = None
+        self._hinglish_key: str = ""
+        self.last_engine: str = ""
         self._device: str = ""
         self._compute_type: str = ""
         self._device, self._compute_type = _detect_device()
@@ -830,7 +834,27 @@ class AudioEngine:
 
         if engine == 'whisper':
             if is_hinglish:
-                # 1. Primary: Zero-STT (most optimized for Hinglish)
+                # 0. Dedicated Hinglish model (Oriserve Hindi2Hinglish: Apex/Swift)
+                key = self.hinglish_key()
+                if key in hinglish_models.MODELS:
+                    if hinglish_models.is_downloaded(key):
+                        try:
+                            print(f"[Audio] Mode: Local (Hinglish {key})")
+                            text = self._transcribe_hinglish(raw_data)
+                            self.last_engine = f"hinglish-{key}"
+                            if text:
+                                text = AudioEngine._post_process_transcription(text)
+                                self.log_history(text, 'xx-HI')
+                            return text
+                        except Exception as e:
+                            print(f"[Audio] Hinglish {key} error: {e}. Falling back to Zero-STT.")
+                    else:
+                        print(f"[Audio] Hinglish model '{key}' not downloaded yet — downloading in "
+                              "background; using Zero-STT for now.")
+                        hinglish_models.download_in_background(key)
+
+                # 1. Fallback: Zero-STT
+                self.last_engine = "zero-stt"
                 try:
                     print("[Audio] Mode: Local (Zero-STT) -> Hinglish Pipeline")
                     text = self._transcribe_zero_stt(raw_data)
@@ -844,6 +868,7 @@ class AudioEngine:
                     print(f"[Audio] Zero-STT Error: {e}. Falling back to Whisper Large-v3-Turbo.")
 
                 # 2. Secondary: Whisper Large-v3-Turbo (Hindi → Romanized)
+                self.last_engine = f"whisper {config.WHISPER_MODEL}"
                 try:
                     print("[Audio] Mode: Local (Whisper Fallback) -> Hinglish Pipeline")
                     text = self._transcribe_whisper_hinglish_fallback(raw_data)
@@ -858,6 +883,8 @@ class AudioEngine:
 
                 # 3. Tertiary: Google Cloud (en-IN handles code-switching well)
                 print("[Audio] Mode: Cloud (Google en-IN)")
+                self.last_engine = "google"
+
                 text = self._transcribe_google(raw_data, 'en-IN', skip_history=True)
                 if text:
                     text = AudioEngine._clean_hinglish(text)
@@ -865,13 +892,83 @@ class AudioEngine:
                 return text
 
             try:
+                self.last_engine = f"whisper {config.WHISPER_MODEL}"
                 text = self._transcribe_whisper(raw_data, language)
                 return AudioEngine._post_process_transcription(text)
             except Exception as e:
                 print(f"[Audio] Whisper failed ({e}), falling back to Google...")
                 return self._transcribe_google(raw_data, google_lang)
 
+        self.last_engine = "google"
         return self._transcribe_google(raw_data, google_lang)
+
+    # ------------------------------------------------------------------
+    #  Dedicated Hinglish models
+    # ------------------------------------------------------------------
+    def hinglish_key(self) -> str:
+        return hinglish_models.resolve(config.HINGLISH_MODEL, self._device == "cuda")
+
+    def _get_hinglish_model(self) -> Any:
+        key = self.hinglish_key()
+        if self._hinglish_model is not None and self._hinglish_key == key:
+            return self._hinglish_model
+        from faster_whisper import WhisperModel
+        compute = self._compute_type if self._device == "cuda" else "int8"
+        print(f"[Audio] Loading Hinglish model '{key}' ({self._device}, {compute})...")
+        self._hinglish_model = WhisperModel(hinglish_models.model_dir(key), device=self._device,
+                                            compute_type=compute)
+        self._hinglish_key = key
+        print(f"[Audio] Hinglish model '{key}' loaded.")
+        return self._hinglish_model
+
+    def reload_hinglish_model(self) -> None:
+        self._hinglish_model = None
+        self._hinglish_key = ""
+
+    def _hinglish_segments(self, audio: Any, beam: int = 5) -> list:
+        """Run the Hinglish model; returns kept segments (hallucinations dropped).
+        These models write Roman Hinglish when decoding with language='en'."""
+        model = self._get_hinglish_model()
+        kwargs: dict[str, Any] = dict(language="en", task="transcribe", beam_size=beam,
+                                      best_of=1, temperature=0.0,
+                                      condition_on_previous_text=False,
+                                      no_speech_threshold=config.NO_SPEECH_THRESHOLD,
+                                      log_prob_threshold=config.LOG_PROB_THRESHOLD,
+                                      compression_ratio_threshold=2.4,
+                                      vad_filter=True,
+                                      vad_parameters=dict(min_speech_duration_ms=200,
+                                                          speech_pad_ms=400))
+        glossary = vocabulary_prompt()
+        if glossary:
+            kwargs["initial_prompt"] = glossary
+        segs, _ = model.transcribe(audio, **kwargs)
+        kept = []
+        for sg in segs:
+            t = sg.text.strip()
+            if not t or getattr(sg, "compression_ratio", 0) > 2.4:
+                continue
+            if getattr(sg, "no_speech_prob", 0) > 0.6 and getattr(sg, "avg_logprob", 0) < -0.8:
+                continue
+            if re.search(r"\b(\w+(?:\s+\w+){0,2})(?:\s+\1){3,}\b", t, re.IGNORECASE):
+                continue
+            if t.lower().startswith("glossary"):
+                continue
+            kept.append(sg)
+        return kept
+
+    @staticmethod
+    def _finish_hinglish(text: str) -> str:
+        if any('\u0900' <= c <= '\u097F' for c in text):   # rare Devanagari slip
+            text = AudioEngine._transliterate_to_roman(text)
+        return hinglish_models.casual_spelling(text).strip()
+
+    def _transcribe_hinglish(self, raw_data: bytes) -> str:
+        audio_np = self._preprocess_audio(raw_data, self.rate, for_whisper=True)
+        t0 = time.time()
+        segs = self._hinglish_segments(audio_np)
+        text = AudioEngine._finish_hinglish(" ".join(sg.text.strip() for sg in segs))
+        print(f"[Audio] Hinglish ({self._hinglish_key}, {time.time() - t0:.2f}s): {text}")
+        return text
 
     @staticmethod
     def _apply_spoken_commands(text: Optional[str]) -> Optional[str]:
@@ -1170,7 +1267,9 @@ class AudioEngine:
     def preview_snapshot(self) -> Optional[str]:
         """Quick, low-effort transcript of the audio so far (Whisper only).
         Returns None when preview isn't possible right now."""
-        if not self.is_recording or self._whisper_model is None:
+        hinglish = (getattr(self, "_preview_lang", "") == "xx-HI"
+                    and self._hinglish_model is not None)
+        if not self.is_recording or (self._whisper_model is None and not hinglish):
             return None
         frames = list(self.audio_frames)
         raw = b"".join(frames[-int(self.rate / self.chunk_size * 20):])  # last ~20 s
@@ -1178,6 +1277,9 @@ class AudioEngine:
             return None
         try:
             audio_np = self._preprocess_audio(raw, self.rate, for_whisper=True)
+            if hinglish:
+                segs = self._hinglish_segments(audio_np, beam=1)
+                return AudioEngine._finish_hinglish(" ".join(sg.text.strip() for sg in segs))
             lang = (getattr(self, "_preview_lang", "") or "").split("-")[0] or None
             if lang == "xx":
                 lang = "hi"
@@ -1194,6 +1296,14 @@ class AudioEngine:
                         with_segments: bool = False) -> Any:
         """Transcribe an audio/video file (WAV, MP3, M4A, MP4, OGG, WebM, FLAC…)
         with the local Whisper model. Returns text, or (text, segments)."""
+        if language == "xx-HI" and hinglish_models.is_downloaded(self.hinglish_key()):
+            segments = []
+            for sg in self._hinglish_segments(path, beam=2):
+                t = AudioEngine._finish_hinglish(sg.text.strip())
+                if t:
+                    segments.append({"start": round(sg.start, 2), "end": round(sg.end, 2), "text": t})
+            text = " ".join(x["text"] for x in segments).strip()
+            return (text, segments) if with_segments else text
         model = self._get_whisper_model()
         lang = language.split("-")[0] if language else None
         if lang == "xx":
