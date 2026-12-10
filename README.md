@@ -11,10 +11,11 @@ Hold a key. Speak. Release. Your words land where the cursor is.
 
 ## For end users — just want to use it
 
-👉 **[INSTALL.md](INSTALL.md)** — download the pre-built `.exe` from the
+👉 **[INSTALL.md](INSTALL.md)** — download `BoloSetup-<version>.exe` (or the
+portable zip) from the
 [Releases page](https://github.com/ssdevstudio/bolo-voice-to-text/releases/latest)
-and follow the 5-minute quick-install guide. No Python or developer tools
-needed.
+and follow the 5-minute quick-install guide. No admin rights, Python or
+developer tools needed.
 
 ---
 
