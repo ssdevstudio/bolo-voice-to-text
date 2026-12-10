@@ -220,7 +220,8 @@ class BildGUI(ctk.CTk):
         self.on_settings_change = on_settings_change
         self.on_exit_callback = on_exit
         self.title(config.APP_NAME)
-        self.geometry("960x660"); self.minsize(820, 560)
+        self.on_hidden = None          # set by the app: first-close tray hint
+        self.geometry(self._initial_geometry()); self.minsize(820, 560)
         ctk.set_appearance_mode("dark")
         self.configure(fg_color=BG)
         try: self.iconbitmap(create_default_icon())
@@ -297,6 +298,12 @@ class BildGUI(ctk.CTk):
         # Initial language badge
         self.update_ui_language(config.DEFAULT_LANGUAGE)
         self.protocol("WM_DELETE_WINDOW", self.on_close_clicked)
+        # Keyboard shortcuts, as in other desktop apps
+        self.bind_all("<Control-comma>", lambda _e: self.show_settings())
+        self.bind_all("<Control-w>", lambda _e: self.on_close_clicked())
+        for n, fn in enumerate((self.show_dashboard, self.show_history, self.show_meetings,
+                                self.show_settings), start=1):
+            self.bind_all(f"<Control-Key-{n}>", lambda _e, f=fn: f())
         # Re-raise active view on restore
         self.bind("<Map>", self._on_restore)
 
@@ -932,6 +939,8 @@ class BildGUI(ctk.CTk):
                 w.pack_forget()
         for w, kw in self._sett_tabs.get(name, []):
             w.pack(**kw)
+        if name == "Audio" and hasattr(self, "mic_option"):
+            self._load_mics()          # earphones may have been plugged in since
         try:
             self._sett_scroll._parent_canvas.yview_moveto(0)
         except Exception:
@@ -961,6 +970,8 @@ class BildGUI(ctk.CTk):
         b("Open data folder", lambda: os.startfile(config._get_user_data_dir()))
         b("Open logs", lambda: os.startfile(os.path.join(config._get_user_data_dir(), "logs")))
         b("GitHub", lambda: webbrowser.open("https://github.com/ssdevstudio/bolo-voice-to-text"))
+        ctk.CTkLabel(card, text="Window shortcuts: Ctrl+,  Settings   ·   Ctrl+1–4  switch pages   ·   "
+                     "Ctrl+W  hide to tray", font=_f(10), text_color=MUT).pack(anchor="w", padx=18, pady=(0, 6))
         self.about_update_lbl = ctk.CTkLabel(card, text="", font=_f(11), text_color=MUT)
         self.about_update_lbl.pack(anchor="w", padx=18, pady=(0, 12))
 
@@ -1570,8 +1581,50 @@ class BildGUI(ctk.CTk):
         self.on_settings_change("language", config.DEFAULT_LANGUAGE)
 
     # ── Window ────────────────────────────────────────────────────────────
-    def hide_window(self) -> None: self.withdraw()
-    def on_close_clicked(self) -> None: self.hide_window()
+    def _initial_geometry(self) -> str:
+        """Last size/position if it still fits on a screen, else 960x660 centred."""
+        import re as _re
+        w, h = 960, 660
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        m = _re.fullmatch(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", config.WINDOW_GEOMETRY or "")
+        if m:
+            gw, gh, gx, gy = map(int, m.groups())
+            # Accept it if the title bar is reachable on the virtual desktop
+            vx, vy, vw, vh = self._virtual_screen()
+            if 820 <= gw <= vw and 560 <= gh <= vh and vx - gw + 120 <= gx <= vx + vw - 120 and vy <= gy <= vy + vh - 60:
+                return f"{gw}x{gh}+{gx}+{gy}"
+        return f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}"
+
+    @staticmethod
+    def _virtual_screen() -> tuple:
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            return (u.GetSystemMetrics(76), u.GetSystemMetrics(77),   # SM_X/YVIRTUALSCREEN
+                    u.GetSystemMetrics(78), u.GetSystemMetrics(79))   # SM_CX/CYVIRTUALSCREEN
+        except Exception:
+            return (0, 0, 3840, 2160)
+
+    def save_geometry(self) -> None:
+        try:
+            if self.state() == "normal" and self.winfo_viewable():
+                g = self.geometry()
+                if g != config.WINDOW_GEOMETRY:
+                    config.save_setting("WINDOW_GEOMETRY", g)
+        except Exception:
+            pass
+
+    def hide_window(self) -> None:
+        self.save_geometry()
+        self.withdraw()
+
+    def on_close_clicked(self) -> None:
+        self.hide_window()
+        if self.on_hidden:
+            try:
+                self.on_hidden()
+            except Exception as e:
+                print(f"[GUI] on_hidden failed: {e}")
     def show_window(self) -> None:
         self.deiconify(); self.lift(); self.focus_force()
         # Re-raise the correct view after restore

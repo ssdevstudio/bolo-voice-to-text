@@ -46,6 +46,62 @@ def _cleanup_temp_files() -> None:
 # Register cleanup handler
 atexit.register(_cleanup_temp_files)
 
+_SHOW_REQUEST = os.path.join(os.path.dirname(_LOCK_FILE), ".bolo-show")
+
+
+def _running_bolo_pid() -> int | None:
+    """PID of another live Bolo, from the lock file (None if none)."""
+    try:
+        import psutil
+        with open(_LOCK_FILE, "r") as f:
+            pid = int(f.read().strip())
+        if pid == os.getpid():
+            return None
+        proc = psutil.Process(pid)
+        return pid if "bolo" in " ".join(proc.cmdline()).lower() else None
+    except Exception:
+        return None
+
+
+def _hand_over_to_running_instance(minimized: bool) -> bool:
+    """Like other Windows apps: launching Bolo again brings the running window
+    forward instead of starting a second copy. Returns True if this process
+    should exit. A copy that doesn't answer within 3 s is treated as hung and
+    replaced (the old behaviour)."""
+    if _running_bolo_pid() is None:
+        return False
+    if minimized:                       # auto-start while already running: nothing to do
+        print("[SingleInstance] Already running; startup launch exits")
+        return True
+    try:
+        with open(_SHOW_REQUEST, "w") as f:
+            f.write(str(os.getpid()))
+    except Exception:
+        return False
+    for _ in range(30):
+        time.sleep(0.1)
+        if not os.path.exists(_SHOW_REQUEST):
+            print("[SingleInstance] Running copy brought to front")
+            return True
+    try:
+        os.remove(_SHOW_REQUEST)
+    except Exception:
+        pass
+    print("[SingleInstance] Running copy didn't answer; replacing it")
+    return False
+
+
+def _set_app_identity() -> None:
+    """Own taskbar identity (grouping, pinned icon, notification name) instead of
+    the generic Python/PyInstaller host."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Bolo.VoiceTyping")
+        except Exception:
+            pass
+
+
 def _kill_existing_instances() -> None:
     """Kill prior Bolo instance via lock-file PID.
 
@@ -125,10 +181,15 @@ class BoloApp:
             print("[Main] Starting minimized to system tray")
         self.tray = TrayIcon(self.quit_app, self.set_language)
         self.tray.volume_provider = self.audio_engine
+        self.audio_engine.on_mic_changed = lambda name: self._schedule_gui(
+            lambda: self.overlay.show("info", f"Now listening on: {name}", hold_ms=3000))
         self.overlay = RecordingOverlay(self.gui, lambda: self.audio_engine.current_volume,
                                         lambda: self.monitor.hands_free)
-        self.tray.on_show_gui = self.gui.show_window
+        self.overlay.on_state = self.tray.set_status          # tooltip follows the pill
+        self.tray.on_show_gui = lambda: self._schedule_gui(self.gui.show_window)
+        self.tray.on_show_settings = lambda: self._schedule_gui(self._open_settings)
         self.tray.on_reconnect = self.audio_engine.reconnect_mic
+        self.gui.on_hidden = self._on_window_hidden
         # Pass target_hwnd to stop_recording
         self.monitor = HotkeyMonitor(self.start_recording, self.stop_recording,
                                      on_cancel=self.cancel_recording,
@@ -155,9 +216,11 @@ class BoloApp:
                 self._ensure_hinglish_model()
         elif key == 'hotkey':
             self.monitor.update_key(value)
+            self.tray.refresh_tooltip()
         elif key == 'shortcut_mode':
             self.monitor.set_mode(value)
             self._schedule_gui(self.gui.refresh_hotkey_hint)
+            self.tray.refresh_tooltip()
         elif key == 'paste_last':
             self.monitor.set_paste_last_enabled(bool(value))
         elif key == 'annotate':
@@ -272,7 +335,8 @@ class BoloApp:
         if db is None:
             return ""
         word = "quiet" if db < self.QUIET_MIC_DB else ("good" if db < -6 else "too loud")
-        return f" · mic {word} ({db:.0f} dB)"
+        name = (getattr(self.audio_engine, "current_mic", "") or "").strip()
+        return f" · mic {word} ({db:.0f} dB{', ' + name if name else ''})"
 
     def _mic_too_quiet(self, force: bool = False) -> bool:
         """True (at most every 10 min, unless force) when the last recording was very quiet."""
@@ -533,6 +597,8 @@ class BoloApp:
             res = check()
             if res:
                 self._schedule_gui(lambda: self.gui.show_update_banner(*res))
+                self.tray.notify(f"{config.APP_NAME} {res[0]} is available",
+                                 "Open Bolo to download the update.")
         threading.Thread(target=run, daemon=True).start()
 
     def _schedule_gui(self, callback: Callable[[], None]) -> None:
@@ -565,6 +631,7 @@ class BoloApp:
         self.gui.after(8000, lambda: threading.Thread(target=self.meetings.resume_pending, daemon=True).start())
         tray_t = threading.Thread(target=self.tray.run, daemon=True)
         tray_t.start()
+        self.gui.after(700, self._poll_show_request)
         # First-launch onboarding wizard (skipped on subsequent runs)
         try:
             self.gui.after(300, lambda: maybe_show_onboarding(self.gui, self.audio_engine))
@@ -591,10 +658,39 @@ class BoloApp:
             if not self._quitting:
                 self.quit_app()
 
+    # ── Window / single instance ──────────────────────────────────────────
+    def _open_settings(self) -> None:
+        self.gui.show_window()
+        self.gui.show_settings()
+
+    def _on_window_hidden(self) -> None:
+        """Closing the window keeps Bolo in the tray — say so the first time."""
+        if not config.TRAY_HINT_SHOWN:
+            config.save_setting("TRAY_HINT_SHOWN", True)
+            self.tray.notify(f"{config.APP_NAME} is still running",
+                             f"It keeps listening for {config.ACTIVATION_KEY.upper()} from the tray. "
+                             "Right-click the tray icon to quit.")
+
+    def _poll_show_request(self) -> None:
+        """Another launch (Start menu, desktop icon) asked this instance to come forward."""
+        try:
+            if os.path.exists(_SHOW_REQUEST):
+                os.remove(_SHOW_REQUEST)
+                print("[SingleInstance] Show request from a second launch")
+                self.gui.show_window()
+        except Exception as e:
+            print(f"[SingleInstance] show request failed: {e}")
+        if not self._quitting:
+            self.gui.after(700, self._poll_show_request)
+
     def quit_app(self) -> None:
         if self._quitting:
             return
         self._quitting = True
+        try:
+            self.gui.save_geometry()
+        except Exception:
+            pass
         print(f"{config.APP_NAME} shutting down...")
         try:
             if self.meetings.is_recording:
@@ -658,6 +754,10 @@ class BoloApp:
 
         def done(ok):
             if ok:
+                m = hinglish_models.MODELS.get(key)
+                self.tray.notify("Hinglish model ready",
+                                 f"{m.label.split(' —')[0] if m else key} is installed. "
+                                 "Dictation now uses it.")
                 try:
                     self.audio_engine._get_hinglish_model()   # swaps to the new model
                 except Exception as e:
@@ -778,10 +878,13 @@ Examples:
     global_args = parser.parse_args()
 
     # ─── Initialize Structured Logging ─────────────────────────────────────
+    _set_app_identity()
     _logger = setup_logging(config.APP_NAME)
     _logger.info(f"{config.APP_NAME} v{config.VERSION} starting...")
 
-    _kill_existing_instances()  # Purana band karo
+    if _hand_over_to_running_instance(minimized=global_args.minimized):
+        sys.exit(0)
+    _kill_existing_instances()  # Purana (hung) band karo
     _write_lock()               # Apna PID likho
     # Trim history entries older than 7 days (function existed but was never
     # wired in at startup — history.json grew unbounded despite MAX_HISTORY

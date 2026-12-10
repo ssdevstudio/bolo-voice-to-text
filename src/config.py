@@ -110,8 +110,10 @@ _DEFAULTS = {
     "API_ENABLED": True,            # Token-protected local API on 127.0.0.1 (used by bolo-cli)
     "API_PORT": 47821,
     "CHECK_UPDATES": True,          # Ask GitHub once a day whether a newer Bolo release exists
-    "HINGLISH_MODEL": "auto",
-    "SHOW_OVERLAY": True,           # floating status pill while dictating       # auto | apex | swift | prime | zero-stt (see src/hinglish_models.py)
+    "HINGLISH_MODEL": "auto",       # auto | apex | swift | prime | zero-stt (see src/hinglish_models.py)
+    "SHOW_OVERLAY": True,           # floating status pill while dictating
+    "TRAY_HINT_SHOWN": False,       # "Bolo is still running in the tray" shown once
+    "WINDOW_GEOMETRY": "",          # last window size/position, e.g. "960x660+200+120"
 }
 
 # Settings that only accept a fixed set of string values
@@ -206,6 +208,8 @@ _SETTING_TYPES = {
     "CHECK_UPDATES": bool,
     "HINGLISH_MODEL": str,
     "SHOW_OVERLAY": bool,
+    "TRAY_HINT_SHOWN": bool,
+    "WINDOW_GEOMETRY": str,
 }
 
 # Apply defaults initially
@@ -252,6 +256,8 @@ API_PORT = _DEFAULTS["API_PORT"]
 CHECK_UPDATES = _DEFAULTS["CHECK_UPDATES"]
 HINGLISH_MODEL = _DEFAULTS["HINGLISH_MODEL"]
 SHOW_OVERLAY = _DEFAULTS["SHOW_OVERLAY"]
+TRAY_HINT_SHOWN = _DEFAULTS["TRAY_HINT_SHOWN"]
+WINDOW_GEOMETRY = _DEFAULTS["WINDOW_GEOMETRY"]
 
 SETTINGS_FILE = "settings.json"
 HISTORY_FILE = "history.json"

@@ -78,6 +78,7 @@ class RecordingOverlay:
     # ── public API ─────────────────────────────────────────────────────────
     def show(self, state: str, text: str = "", hold_ms: int | None = None) -> None:
         """Show a state. ``hold_ms`` hides it again after that many ms."""
+        self._notify_state(state)
         if not config.SHOW_OVERLAY or state not in _STATES:
             return
         recording = state in ("listening", "locked")
@@ -103,7 +104,17 @@ class RecordingOverlay:
         if self.state in ("listening", "locked"):
             self.text = text
 
+    def _notify_state(self, state: str) -> None:
+        """Mirror the state to listeners (the tray tooltip), even with the pill off."""
+        cb = getattr(self, "on_state", None)
+        if cb:
+            try:
+                cb(state if state in ("listening", "locked", "processing", "rewriting") else "idle")
+            except Exception:
+                pass
+
     def hide(self) -> None:
+        self._notify_state("idle")
         self.state = ""
         self._hide_job = None
         if self._anim:

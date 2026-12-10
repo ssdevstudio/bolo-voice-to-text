@@ -373,7 +373,29 @@ def test_audio_front_end():
     assert 0.5 < rq / rn < 2.0, (rq, rn)
     assert np.abs(n).max() <= 0.951 and np.abs(q).max() <= 0.951
     assert AE._LOOP_RE.sub(r"\1", "theek hai theek hai theek hai theek hai chalo") == "theek hai chalo"
+    sig = AE.mic_signature()          # "count|default mic" on Windows, "" elsewhere
+    assert sig == "" or ("|" in sig and sig.split("|")[0].isdigit()), sig
     print("test_audio_front_end: PASS")
+
+
+def test_tray_tooltip():
+    try:
+        from src.tray_icon import TrayIcon
+    except Exception as e:          # pystray needs a desktop session on Linux CI
+        print(f"test_tray_tooltip: SKIP ({e})")
+        return
+    t = TrayIcon(lambda: None, lambda code: None)
+    t.current_lang_label = "Hinglish"
+    tip = t.tooltip()
+    assert tip.startswith("Bolo — Ready") and "Hinglish" in tip and len(tip) <= 127, tip
+    assert t.tooltip("processing") == "Bolo — Transcribing…"
+    t.set_status("listening")
+    assert t._state == "listening" and t.tooltip().endswith("Listening…")
+    t.set_icon_state(recording=False)          # stop pressed → transcribing
+    assert t._state == "processing"
+    t.set_status("bogus")
+    assert t._state == "idle"
+    print("test_tray_tooltip: PASS")
 
 
 def test_lifetime_stats():
@@ -401,4 +423,5 @@ if __name__ == "__main__":
     test_ai_outcome_reported()
     test_lifetime_stats()
     test_audio_front_end()
+    test_tray_tooltip()
     print("All feature tests passed.")

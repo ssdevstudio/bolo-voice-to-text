@@ -54,9 +54,9 @@ Name: "startup"; Description: "Start Bolo when I sign in to Windows"; GroupDescr
 Source: "..\dist\Bolo\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "Bolo.VoiceTyping"; Comment: "Voice typing for Windows"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "Bolo.VoiceTyping"; Comment: "Voice typing for Windows"; Tasks: desktopicon
 
 [Registry]
 ; Same value Bolo writes itself for "Run on Startup", so the in-app switch stays in sync.

@@ -2,6 +2,7 @@ import collections
 import json
 import os
 import re
+import sys
 import threading
 import time
 
@@ -80,6 +81,38 @@ VAD_PARAMS = dict(threshold=0.3, min_speech_duration_ms=150,
 # (repetition loop / very low confidence) — costs nothing on good audio.
 TEMPERATURE_FALLBACK = [0.0, 0.2, 0.4]
 _LOOP_RE = re.compile(r"\b(\w+(?:\s+\w+){0,2})(?:\s+\1){3,}\b", re.IGNORECASE)
+
+
+def mic_signature() -> str:
+    """Cheap fingerprint of the Windows microphone setup: how many capture devices
+    exist and which one is the default. Changes when a headset / earphones are
+    plugged in or removed, or the default mic is switched in Sound settings.
+    (PortAudio only enumerates devices when it is initialised, so Bolo has to
+    notice this itself and reopen the stream.)"""
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class WAVEINCAPSW(ctypes.Structure):
+            _fields_ = [("wMid", wintypes.WORD), ("wPid", wintypes.WORD), ("vDriverVersion", wintypes.UINT),
+                        ("szPname", wintypes.WCHAR * 32), ("dwFormats", wintypes.DWORD),
+                        ("wChannels", wintypes.WORD), ("wReserved1", wintypes.WORD)]
+        winmm = ctypes.windll.winmm
+        winmm.waveInMessage.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p]
+        count = winmm.waveInGetNumDevs()
+        dev, flags = wintypes.DWORD(0), wintypes.DWORD(0)
+        DRVM_MAPPER_PREFERRED_GET, WAVE_MAPPER = 0x2015, ctypes.c_void_p(0xFFFFFFFF)
+        name = ""
+        if winmm.waveInMessage(WAVE_MAPPER, DRVM_MAPPER_PREFERRED_GET,
+                               ctypes.byref(dev), ctypes.byref(flags)) == 0:
+            caps = WAVEINCAPSW()
+            if winmm.waveInGetDevCapsW(dev.value, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+                name = caps.szPname
+        return f"{count}|{name}"
+    except Exception:
+        return ""
 
 
 def _voiced_rms(audio: np.ndarray, frame: int = 320) -> float:
@@ -265,6 +298,7 @@ class AudioEngine:
                 start=True
             )
             print("[Audio] Stream initialized successfully")
+            self._note_mic()
         except Exception as e:
             print(f"[Audio] Failed to initialize stream: {e}")
             self.stream = None
@@ -284,6 +318,7 @@ class AudioEngine:
                     start=True
                 )
                 print("[Audio] Stream recovered successfully")
+                self._note_mic()
             except Exception as e2:
                 print(f"[Audio] Stream recovery failed: {e2}")
                 raise RuntimeError(f"Cannot initialize audio stream: {e2}")
@@ -303,9 +338,55 @@ class AudioEngine:
             self._bg_listener_thread = threading.Thread(target=self._bg_listener_loop, daemon=True)
             self._bg_listener_thread.start()
 
+    def _note_mic(self) -> None:
+        """Remember which mic the stream opened (for logs, the UI and change detection)."""
+        self._mic_sig = mic_signature()
+        self._mic_checked = time.time()
+        try:
+            idx = self._input_device_index()
+            info = (self.p.get_device_info_by_index(idx) if idx is not None
+                    else self.p.get_default_input_device_info())
+            self.current_mic = str(info.get("name", ""))
+        except Exception:
+            self.current_mic = ""
+        print(f"[Audio] Listening on: {self.current_mic or 'unknown mic'}")
+
+    def mic_changed(self) -> bool:
+        """True when Windows' microphones changed since the stream was opened."""
+        sig = mic_signature()
+        return bool(sig) and sig != getattr(self, "_mic_sig", sig)
+
+    def follow_mic_change(self) -> bool:
+        """Reopen the stream on the new default / selected mic. Returns True if it switched."""
+        if getattr(self, "_reconnecting", False) or not self.mic_changed():
+            return False
+        self._reconnecting = True
+        try:
+            old = getattr(self, "current_mic", "")
+            print(f"[Audio] Microphones changed ({mic_signature()}); reopening the mic...")
+            self.reconnect_mic()
+            print(f"[Audio] Mic switched: {old or '?'} -> {getattr(self, 'current_mic', '') or '?'}")
+            cb = getattr(self, "on_mic_changed", None)
+            if cb and getattr(self, "current_mic", "") != old:
+                try:
+                    cb(self.current_mic)
+                except Exception:
+                    pass
+            return True
+        finally:
+            self._reconnecting = False
+
     def _bg_listener_loop(self) -> None:
         """Always running background thread to fill pre-roll buffer and show volume."""
         while not self._stop_engine_event.is_set():
+            # Headset plugged in / removed? Check every 2 s (a few µs), and reopen
+            # from another thread (reconnect_mic joins this one).
+            if not self.is_recording and time.time() - getattr(self, "_mic_checked", 0.0) > 2.0:
+                self._mic_checked = time.time()
+                if self.mic_changed() and not getattr(self, "_reconnecting", False):
+                    threading.Thread(target=self.follow_mic_change, daemon=True).start()
+                    time.sleep(0.2)
+                    continue
             if not self.is_recording:
                 try:
                     if self.stream is None or not self.stream.is_active():
@@ -713,6 +794,16 @@ class AudioEngine:
     # ------------------------------------------------------------------
     def start_recording(self) -> None:
         print("[Audio] start_recording() called")
+        # Plugged earphones in a moment ago? Switch before we start listening
+        # (or wait for a switch the background thread already started).
+        for _ in range(30):
+            if not getattr(self, "_reconnecting", False):
+                break
+            time.sleep(0.1)
+        try:
+            self.follow_mic_change()
+        except Exception as e:
+            print(f"[Audio] mic change check failed: {e}")
         with self._lock:
             if self.is_recording:
                 print("[Audio] Already recording, ignoring")
