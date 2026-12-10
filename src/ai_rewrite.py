@@ -67,6 +67,43 @@ def _get_json(url: str, timeout: float) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
+def gpu_share(ep: Endpoint, model: str, timeout: float = 1.0) -> float | None:
+    """Fraction of a loaded Ollama model that sits in GPU memory (None = unknown /
+    not loaded). Below 1.0 the rest runs on the CPU and generation is several times slower."""
+    if ep.kind != "ollama":
+        return None
+    try:
+        for m in _get_json(ep.url + "/api/ps", timeout).get("models", []):
+            if model in (m.get("name"), m.get("model")):
+                size, vram = float(m.get("size") or 0), float(m.get("size_vram") or 0)
+                return vram / size if size else None
+    except Exception:
+        return None
+    return None
+
+
+# Local 4-9B models still translate Hinglish into English when the instruction says
+# "professional email" — unless the language is stated explicitly, after the instruction.
+_HINGLISH_RULE = ("LANGUAGE: the text is Hinglish — Hindi written in Roman letters, mixed with English "
+                  "words. Write the result in the same Hinglish (Roman letters). Do NOT translate it into "
+                  "English, and do not write Devanagari. Only fix grammar, punctuation and politeness.")
+_OTHER_RULE = ("LANGUAGE: write the result in the same language and script as the text. "
+               "Do NOT translate it into English.")
+
+
+def language_rule(language: str | None) -> str:
+    lang = (language or "").lower()
+    if lang == "xx-hi":
+        return _HINGLISH_RULE
+    if lang and not lang.startswith("en"):
+        return _OTHER_RULE
+    return ""
+
+
+# When the model spills onto the CPU, wait at least this long before giving up.
+SLOW_MODEL_TIMEOUT = 30.0
+
+
 def _post_json(url: str, body: dict, timeout: float) -> dict:
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json"})
@@ -185,11 +222,22 @@ class Rewriter:
             try:
                 chat(r[0], r[1], "Reply with OK.", "OK", timeout=180, max_tokens=4)
                 print(f"[AI] Warmed {r[1]}")
+                self._note_placement(*r)
             except Exception as e:
                 print(f"[AI] Warm-up failed: {e}")
 
+    def _note_placement(self, ep: Endpoint, model: str) -> float | None:
+        share = gpu_share(ep, model)
+        if share is not None and share < 0.9:
+            cpu = round((1 - share) * 100)
+            self.last_status = (f"{model} via {ep.label} — {cpu}% runs on the CPU (doesn't fit in GPU "
+                                f"memory next to the speech model), so rewrites take ~10-20 s. "
+                                f"A smaller model (e.g. a 4B one) would be much faster.")
+            print(f"[AI] {model}: {cpu}% on CPU")
+        return share
+
     def rewrite(self, text: str, instruction: str = "", vocabulary: list[str] | None = None,
-                timeout: float | None = None) -> str:
+                timeout: float | None = None, language: str | None = None) -> str:
         self.last_outcome = ""
         if not text.strip():
             return text
@@ -202,8 +250,16 @@ class Rewriter:
         system = BASE_PROMPT + "\n\nInstruction: " + (instruction.strip() or DEFAULT_INSTRUCTION)
         if vocabulary:
             system += "\nSpell these names/terms exactly like this: " + ", ".join(vocabulary[:100]) + "."
+        rule = language_rule(language if language is not None else config.DEFAULT_LANGUAGE)
+        if rule:
+            system += "\n\n" + rule
+        limit = timeout or float(config.AI_TIMEOUT)
+        if timeout is None:
+            share = self._note_placement(ep, model)
+            if share is not None and share < 0.9:
+                limit = max(limit, SLOW_MODEL_TIMEOUT)
         try:
-            out = chat(ep, model, system, text, timeout=timeout or float(config.AI_TIMEOUT),
+            out = chat(ep, model, system, text, timeout=limit,
                        max_tokens=max(256, len(text) * 2))
         except (urllib.error.URLError, TimeoutError, OSError, KeyError, ValueError) as e:
             print(f"[AI] Rewrite failed ({e}); pasting original text")

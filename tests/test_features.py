@@ -80,6 +80,10 @@ def test_ai_rewrite_local_only():
     assert out == "Hello team.", out
     sys_prompt = FakeLLM.seen[-1]["messages"][0]["content"]
     assert "NEVER translate" in sys_prompt and "Bolo" in sys_prompt
+    r.rewrite("um hello team", "Fix it", language="xx-HI")
+    assert "Hinglish (Roman letters)" in FakeLLM.seen[-1]["messages"][0]["content"]
+    r.rewrite("um hello team", "Fix it", language="en-IN")
+    assert "LANGUAGE:" not in FakeLLM.seen[-1]["messages"][0]["content"]
     # remote endpoints and cloud models are refused
     assert not ai_rewrite.is_local_url("http://example.com:1234")
     assert ai_rewrite.is_cloud_model("gpt-oss:120b-cloud") and ai_rewrite.is_cloud_model("kimi-k2.6:cloud")

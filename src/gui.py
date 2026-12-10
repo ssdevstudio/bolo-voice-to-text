@@ -868,7 +868,7 @@ class BildGUI(ctk.CTk):
         ctk.CTkButton(r_aim, text="↻", width=30, height=28, fg_color=CRD2, hover_color=BDR, text_color=TXT,
                       corner_radius=8, font=_f(12), command=self.refresh_ai_models).pack(side="right", padx=(8, 0))
         r_ait = row(c_ai, "Time Limit", "If the model is slower than this, Bolo pastes the text without the rewrite.")
-        opt(r_ait, ["5s", "10s", "20s", "30s", "60s"], self.change_ai_timeout, f"{int(config.AI_TIMEOUT)}s", w=100)
+        opt(r_ait, ["5s", "10s", "15s", "20s", "30s", "60s"], self.change_ai_timeout, f"{int(config.AI_TIMEOUT)}s", w=100)
         aib = ctk.CTkFrame(c_ai, fg_color="transparent")
         aib.pack(fill="x", padx=18, pady=(10, 14))
         ctk.CTkButton(aib, text="Test", width=72, height=28, fg_color=ACC, hover_color=ACC2, text_color="white",

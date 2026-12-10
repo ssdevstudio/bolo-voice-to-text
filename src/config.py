@@ -104,7 +104,8 @@ _DEFAULTS = {
     "AI_ENABLED": False,            # Rewrite dictations with a local LLM (LM Studio / Ollama)
     "AI_ENDPOINT": '',              # '' = auto-detect LM Studio (:1234) then Ollama (:11434)
     "AI_MODEL": '',                 # '' = first local model the endpoint offers
-    "AI_TIMEOUT": 10.0,             # Seconds; on timeout the un-rewritten text is pasted
+    "AI_TIMEOUT": 15.0,             # Seconds; on timeout the un-rewritten text is pasted
+                                    # (raised to 30 s automatically when the model spills onto the CPU)
     "ANNOTATE_ENABLED": True,       # Ctrl+Alt+A: draw on a screenshot while you talk
     "API_ENABLED": True,            # Token-protected local API on 127.0.0.1 (used by bolo-cli)
     "API_PORT": 47821,
