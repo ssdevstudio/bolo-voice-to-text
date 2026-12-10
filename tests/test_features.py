@@ -1,0 +1,268 @@
+"""Tests for the Hex-inspired features: output modes, local AI rewrite,
+history, meetings store + search, MCP server, local API, update check.
+
+Runs against a temporary data dir and a fake local LLM server — no real
+model, microphone or network needed.
+
+Run:  python -X utf8 tests/test_features.py
+"""
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from src import config  # noqa: E402
+
+TMP = tempfile.mkdtemp(prefix="bolo_test_")
+config._get_user_data_dir = lambda: TMP  # isolate all files
+config._get_history_path = lambda: os.path.join(TMP, "history.json")
+
+from src import ai_rewrite, history, mcp_server, meeting_store, modes, text_output, updates  # noqa: E402
+
+
+# ── fake OpenAI-compatible server ─────────────────────────────────────────
+class FakeLLM(BaseHTTPRequestHandler):
+    seen: list = []
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, obj):
+        raw = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        self._json({"data": [{"id": "big-cloud-model:cloud"}, {"id": "gemma-4-e4b-it"},
+                             {"id": "nomic-embed-text"}]})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeLLM.seen.append(body)
+        user = body["messages"][-1]["content"]
+        self._json({"choices": [{"message": {"content": '"' + user.replace("um ", "").capitalize() + '."'}}]})
+
+
+def start_fake():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeLLM)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_ai_rewrite_local_only():
+    srv = start_fake()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    config.AI_ENDPOINT = url
+    r = ai_rewrite.Rewriter()
+    ep, model = r.resolve()
+    assert model == "gemma-4-e4b-it", model  # cloud + embedding models skipped
+    out = r.rewrite("um hello team", "Fix it", ["Bolo"])
+    assert out == "Hello team.", out
+    sys_prompt = FakeLLM.seen[-1]["messages"][0]["content"]
+    assert "NEVER translate" in sys_prompt and "Bolo" in sys_prompt
+    # remote endpoints and cloud models are refused
+    assert not ai_rewrite.is_local_url("http://example.com:1234")
+    assert ai_rewrite.is_cloud_model("gpt-oss:120b-cloud") and ai_rewrite.is_cloud_model("kimi-k2.6:cloud")
+    assert not ai_rewrite.is_cloud_model("qwen3.5:9b")
+    config.AI_ENDPOINT = "http://10.0.0.5:1234"
+    assert ai_rewrite.Rewriter().rewrite("um hi") == "um hi"  # refused → original
+    # server down → original text, never lost
+    config.AI_ENDPOINT = url
+    srv.shutdown()
+    srv.server_close()
+    r2 = ai_rewrite.Rewriter()
+    assert r2.rewrite("keep me") == "keep me"
+    config.AI_ENDPOINT = ""
+    print("test_ai_rewrite_local_only: PASS")
+
+
+def test_modes_parse_and_match():
+    ms = modes.parse_modes(modes.DEFAULT_MODES_TEXT)
+    names = [m.name for m in ms]
+    assert names[0] == "Default" and "Email" in names
+    assert modes.mode_for("outlook.exe", "Inbox", ms).name == "Email"
+    assert modes.mode_for("chrome.exe", "Inbox (3) - Gmail - Google Chrome", ms).name == "Email"
+    assert modes.mode_for("chrome.exe", "YouTube", ms).name == "Default"
+    assert modes.mode_for("WhatsApp.exe", "", ms).name == "Chat"
+    assert modes.save_modes_text("[broken\nx") is not None  # invalid rejected
+    assert modes.save_modes_text(modes.DEFAULT_MODES_TEXT) is None
+    print("test_modes_parse_and_match: PASS")
+
+
+def test_builtin_steps_and_pipeline():
+    assert modes.remove_fillers("Um, I uh think so.") == "I think so."
+    assert modes.dedupe_words("the the build passed passed") == "the build passed"
+    py = sys.executable.replace("\\", "/")
+    out = modes.run_script(f'"{py}" -c "import sys;print(sys.stdin.read().upper())"', "hello")
+    assert out == "HELLO", out
+    assert modes.run_script("exit 3", "keep") == "keep"
+    text_output.save_replacements([("mera email", "me@example.com")])
+    text_output.save_vocabulary(["GitHub"])
+    res = modes.process("um mera email github pe daal do do", None, ai_enabled=False)
+    assert res.mode == "Default"
+    assert res.text == "um me@example.com GitHub pe daal do", res.text  # Default: no filler removal, dedupe on
+    assert res.steps == ["replacements", "dedupe"], res.steps
+    text_output.save_replacements([])
+    text_output.save_vocabulary([])
+    print("test_builtin_steps_and_pipeline: PASS")
+
+
+def test_history_rich_entries():
+    history.add_entry("Final text.", "final text", "en-IN", app="notepad.exe", engine="google",
+                      mode="Default", steps=["dedupe"], seconds=2.34)
+    history.add_entry("Same.", "Same.", "hi-IN")
+    h = history.load()
+    assert h[-2]["raw"] == "final text" and h[-2]["app"] == "notepad.exe" and h[-2]["seconds"] == 2.3
+    assert "raw" not in h[-1]
+    assert [e["text"] for e in history.search("notepad")] == ["Final text."]
+    assert history.last_text() == "Same."
+    print("test_history_rich_entries: PASS")
+
+
+def _fake_meeting():
+    m = {"id": "20261210-101500", "started": "2026-12-10 10:15:00", "duration": 95, "status": "done",
+         "segments": [
+             {"speaker": "You", "start": 0.0, "end": 3.0, "text": "Let's discuss the release plan."},
+             {"speaker": "You", "start": 3.1, "end": 5.0, "text": "Shipping on Friday."},
+             {"speaker": "Them", "start": 6.0, "end": 9.0, "text": "The deployment pipeline is ready."},
+         ],
+         "notes": {"title": "Release sync", "summary": "- Ship Friday", "chapters": [{"start": 0, "title": "Plan"}]}}
+    meeting_store.save(m)
+    return m
+
+
+def test_meeting_store_and_search():
+    m = _fake_meeting()
+    t = meeting_store.turns(m)
+    assert len(t) == 2 and t[0]["speaker"] == "You" and "Friday" in t[0]["text"]
+    assert meeting_store.transcript_text(m, speaker="Them").startswith("[00:06] Them:")
+    assert os.path.exists(os.path.join(meeting_store.meeting_path(m["id"]), "transcript.md"))
+    hits = meeting_store.search("deploy")  # stemmed
+    assert hits and hits[0]["speaker"] == "Them", hits
+    assert meeting_store.search("pipline"), "typo-tolerant"
+    assert meeting_store.search("zzzz") == []
+    try:
+        meeting_store.meeting_path("../etc")
+        raise AssertionError("path traversal allowed")
+    except ValueError:
+        pass
+    print("test_meeting_store_and_search: PASS")
+
+
+def test_mcp_server():
+    _fake_meeting()
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_meetings", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+         "params": {"name": "search_transcripts", "arguments": {"query": "friday"}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+         "params": {"name": "get_transcript", "arguments": {"meeting_id": "20261210-101500", "speaker": "Them"}}},
+        {"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "bolo-meeting://20261210-101500"}},
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+         "params": {"name": "get_meeting_notes", "arguments": {"meeting_id": "nope"}}},
+        "not json",
+    ]
+    inp = io.StringIO("\n".join(r if isinstance(r, str) else json.dumps(r) for r in reqs) + "\n")
+    out = io.StringIO()
+    mcp_server.serve(inp, out)
+    res = [json.loads(line) for line in out.getvalue().splitlines()]
+    by_id = {r.get("id"): r for r in res}
+    assert len(res) == 8, res  # notification gets no reply
+    assert by_id[1]["result"]["serverInfo"]["name"] == "bolo"
+    assert {t["name"] for t in by_id[2]["result"]["tools"]} >= {"list_meetings", "search_transcripts", "get_transcript"}
+    assert "Release sync" in by_id[3]["result"]["content"][0]["text"]
+    assert "Friday" in by_id[4]["result"]["content"][0]["text"]
+    assert "Them:" in by_id[5]["result"]["content"][0]["text"] and "You:" not in by_id[5]["result"]["content"][0]["text"]
+    assert "## Transcript" in by_id[6]["result"]["contents"][0]["text"]
+    assert by_id[7]["result"]["isError"] is True
+    assert by_id[None]["error"]["code"] == -32700
+    print("test_mcp_server: PASS")
+
+
+class FakeApp:
+    def api_status(self):
+        return {"recording": False}
+
+    def api_dictation(self, a):
+        return {"ok": True, "action": a}
+
+    def api_transcribe(self, path, lang):
+        return {"text": f"transcribed {os.path.basename(path)[-4:]} {lang}"}
+
+    def api_meeting(self, a):
+        return {"ok": True}
+
+    def paste_last(self):
+        pass
+
+
+def _req(port, method, path, token=None, body=None, host=None):
+    h = {}
+    if token:
+        h["Authorization"] = f"Bearer {token}"
+    if host:
+        h["Host"] = host
+    data = None
+    if body is not None:
+        data, h["Content-Type"] = json.dumps(body).encode(), "application/json"
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=h, method=method)
+    try:
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def test_local_api():
+    from src.local_api import LocalAPI
+    api = LocalAPI(FakeApp(), 0)
+    port = api.httpd.server_address[1]
+    api.start()
+    try:
+        tok = api.token
+        assert json.load(open(os.path.join(TMP, "api.json")))["token"] == tok
+        assert _req(port, "GET", "/v1/status")[0] == 401
+        assert _req(port, "GET", "/v1/status", "wrong")[0] == 401
+        assert _req(port, "GET", "/v1/status", tok, host="evil.example")[0] == 401  # DNS rebinding
+        assert _req(port, "GET", "/v1/status", tok) == (200, {"recording": False})
+        assert _req(port, "POST", "/v1/dictation/toggle", tok)[1]["action"] == "toggle"
+        wav = os.path.join(TMP, "a.wav")
+        open(wav, "wb").write(b"RIFF")
+        code, body = _req(port, "POST", "/v1/transcribe", tok, {"path": wav, "language": "hi-IN"})
+        assert code == 200 and body["text"] == "transcribed .wav hi-IN", body
+        assert _req(port, "POST", "/v1/transcribe", tok, {"path": "C:/nope.wav"})[0] == 400
+        assert _req(port, "GET", "/v1/meetings", tok)[0] == 200
+        assert _req(port, "GET", "/v1/nothing", tok)[0] == 404
+    finally:
+        api.stop()
+    print("test_local_api: PASS")
+
+
+def test_update_version_compare():
+    assert updates.is_newer("1.3.1", "1.3.0") and updates.is_newer("v2.0", "1.9.9")
+    assert not updates.is_newer("1.3.0", "1.3.0") and not updates.is_newer("1.2.9", "1.3.0")
+    print("test_update_version_compare: PASS")
+
+
+if __name__ == "__main__":
+    test_ai_rewrite_local_only()
+    test_modes_parse_and_match()
+    test_builtin_steps_and_pipeline()
+    test_history_rich_entries()
+    test_meeting_store_and_search()
+    test_mcp_server()
+    test_local_api()
+    test_update_version_compare()
+    print("All feature tests passed.")

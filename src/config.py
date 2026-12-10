@@ -62,7 +62,7 @@ def atomic_json_write(path: str, data: Any) -> bool:
 
 # Application Settings
 APP_NAME = "Bolo"
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 
 # --- DEFAULTS ---
 _DEFAULTS = {
@@ -94,7 +94,32 @@ _DEFAULTS = {
     "CAPITALIZE_FIRST": True,  # Capitalize first letter of each transcription
     "SPOKEN_COMMANDS": True,   # Convert "full stop"/"comma"/"new line" etc. to their symbols
     "ONBOARDING_COMPLETED": False,  # Hide the first-run wizard once user finishes it
+    # --- Ideas borrowed from Hex (anomalyco/hex) ---
+    "SHORTCUT_MODE": 'hold',        # 'hold' = hold to talk; 'toggle' = tap to start, tap to stop (Esc cancels)
+    "PASTE_LAST_ENABLED": True,     # Ctrl+Alt+V pastes the last dictation again
+    "HISTORY_RETENTION_DAYS": 7,    # History entries older than this are purged at startup
+    "DOUBLE_TAP_LOCK": True,        # Hold mode: tap twice quickly to lock recording, tap again to finish
+    "INPUT_DEVICE": '',             # Microphone name ('' = Windows default)
+    "LIVE_PREVIEW": False,          # Show words while you speak (Whisper engine, uses extra CPU/GPU)
+    "AI_ENABLED": False,            # Rewrite dictations with a local LLM (LM Studio / Ollama)
+    "AI_ENDPOINT": '',              # '' = auto-detect LM Studio (:1234) then Ollama (:11434)
+    "AI_MODEL": '',                 # '' = first local model the endpoint offers
+    "AI_TIMEOUT": 10.0,             # Seconds; on timeout the un-rewritten text is pasted
+    "ANNOTATE_ENABLED": True,       # Ctrl+Alt+A: draw on a screenshot while you talk
+    "API_ENABLED": True,            # Token-protected local API on 127.0.0.1 (used by bolo-cli)
+    "API_PORT": 47821,
+    "CHECK_UPDATES": True,          # Ask GitHub once a day whether a newer Bolo release exists
 }
+
+# Settings that only accept a fixed set of string values
+_SETTING_CHOICES = {
+    "SHORTCUT_MODE": {"hold", "toggle"},
+}
+
+PASTE_LAST_HOTKEY = "ctrl+alt+v"
+ANNOTATE_HOTKEY = "ctrl+alt+a"
+DOUBLE_TAP_WINDOW = 0.3  # seconds between taps for the hold-mode lock
+CANCEL_KEY = "esc"
 
 # --- VALID HOTKEYS WHITELIST ---
 VALID_HOTKEYS = {
@@ -126,6 +151,9 @@ _SETTING_RANGES = {
     "MIN_AUDIO_DURATION": (0.5, 30.0),
     "VAD_THRESHOLD": (0.001, 0.1),
     "STATUS_BAR_TIMEOUT": (0.5, 10.0),
+    "HISTORY_RETENTION_DAYS": (1, 365),
+    "AI_TIMEOUT": (1.0, 120.0),
+    "API_PORT": (1024, 65535),
 }
 
 
@@ -158,6 +186,20 @@ _SETTING_TYPES = {
     "CAPITALIZE_FIRST": bool,
     "SPOKEN_COMMANDS": bool,
     "ONBOARDING_COMPLETED": bool,
+    "SHORTCUT_MODE": str,
+    "PASTE_LAST_ENABLED": bool,
+    "HISTORY_RETENTION_DAYS": int,
+    "DOUBLE_TAP_LOCK": bool,
+    "INPUT_DEVICE": str,
+    "LIVE_PREVIEW": bool,
+    "AI_ENABLED": bool,
+    "AI_ENDPOINT": str,
+    "AI_MODEL": str,
+    "AI_TIMEOUT": (int, float),
+    "ANNOTATE_ENABLED": bool,
+    "API_ENABLED": bool,
+    "API_PORT": int,
+    "CHECK_UPDATES": bool,
 }
 
 # Apply defaults initially
@@ -188,6 +230,20 @@ AUTO_PUNCTUATION = _DEFAULTS["AUTO_PUNCTUATION"]
 CAPITALIZE_FIRST = _DEFAULTS["CAPITALIZE_FIRST"]
 SPOKEN_COMMANDS = _DEFAULTS["SPOKEN_COMMANDS"]
 ONBOARDING_COMPLETED = _DEFAULTS["ONBOARDING_COMPLETED"]
+SHORTCUT_MODE = _DEFAULTS["SHORTCUT_MODE"]
+PASTE_LAST_ENABLED = _DEFAULTS["PASTE_LAST_ENABLED"]
+HISTORY_RETENTION_DAYS = _DEFAULTS["HISTORY_RETENTION_DAYS"]
+DOUBLE_TAP_LOCK = _DEFAULTS["DOUBLE_TAP_LOCK"]
+INPUT_DEVICE = _DEFAULTS["INPUT_DEVICE"]
+LIVE_PREVIEW = _DEFAULTS["LIVE_PREVIEW"]
+AI_ENABLED = _DEFAULTS["AI_ENABLED"]
+AI_ENDPOINT = _DEFAULTS["AI_ENDPOINT"]
+AI_MODEL = _DEFAULTS["AI_MODEL"]
+AI_TIMEOUT = _DEFAULTS["AI_TIMEOUT"]
+ANNOTATE_ENABLED = _DEFAULTS["ANNOTATE_ENABLED"]
+API_ENABLED = _DEFAULTS["API_ENABLED"]
+API_PORT = _DEFAULTS["API_PORT"]
+CHECK_UPDATES = _DEFAULTS["CHECK_UPDATES"]
 
 SETTINGS_FILE = "settings.json"
 HISTORY_FILE = "history.json"
@@ -267,6 +323,11 @@ def _load_settings() -> None:
                 print(f"[Config] Type mismatch for '{key}': expected {expected}, got {type(value).__name__}. Using default.")
                 continue
 
+        choices = _SETTING_CHOICES.get(key)
+        if choices is not None and value not in choices:
+            print(f"[Config] '{key}'={value!r} not one of {sorted(choices)}. Using default '{default}'")
+            continue
+
         # Range check for numeric settings — guards against corrupted config
         rng = _SETTING_RANGES.get(key)
         if rng is not None:
@@ -298,6 +359,11 @@ def save_setting(key: str, value: Any) -> bool:
         if not isinstance(value, str) or value.lower() not in VALID_HOTKEYS:
             print(f"[Config] Error: Invalid hotkey '{value}'. Valid: {', '.join(sorted(VALID_HOTKEYS))}")
             return False
+
+    choices = _SETTING_CHOICES.get(key)
+    if choices is not None and value not in choices:
+        print(f"[Config] Error: '{key}'={value!r} not one of {sorted(choices)}.")
+        return False
 
     # Range validation for numeric settings
     rng = _SETTING_RANGES.get(key)
@@ -405,7 +471,7 @@ PADDING_MEDIUM = 16
 PADDING_SMALL = 10
 
 # Data Storage
-MAX_HISTORY = 50
+MAX_HISTORY = 500  # searchable History (Hex-style); age-limited by HISTORY_RETENTION_DAYS
 MINIMIZE_TO_TRAY_ON_CLOSE = True
 
 # Zero-STT Hinglish Model

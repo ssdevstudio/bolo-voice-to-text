@@ -1,0 +1,213 @@
+"""Rewrite dictations with a small *local* LLM (Hex's "OpenCode rewrite" idea).
+
+Talks to whichever local server the user already runs:
+
+* **LM Studio** — OpenAI-compatible API on ``http://127.0.0.1:1234/v1``
+* **Ollama**    — native API on ``http://127.0.0.1:11434`` (``think: false``
+  so reasoning models such as qwen3.5 answer straight away)
+
+Only loopback endpoints are accepted and Ollama "cloud" models (``*:cloud``,
+``*-cloud``) are never offered or used, so no text leaves the machine.
+
+Every call is deadline-bounded: on timeout or any error the caller gets the
+original text back, so a slow or missing model never loses a dictation.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+
+from . import config
+
+LMSTUDIO_URL = "http://127.0.0.1:1234"
+OLLAMA_URL = "http://127.0.0.1:11434"
+
+BASE_PROMPT = (
+    "You edit text that a person dictated by voice. "
+    "Follow the instruction below, then output ONLY the edited text — no quotes, "
+    "no preamble, no explanations. "
+    "NEVER translate: keep the exact language and script the speaker used "
+    "(English stays English, Hindi stays Hindi, Hinglish stays Hinglish in Roman letters). "
+    "Keep names, numbers, emails and links exactly as written. "
+    "If the text is already fine, return it unchanged."
+)
+
+DEFAULT_INSTRUCTION = (
+    "Fix grammar, punctuation and capitalisation. Remove filler words "
+    "(um, uh, matlab, like) and accidental repetitions. Do not add new content."
+)
+
+
+@dataclass
+class Endpoint:
+    url: str
+    kind: str  # "ollama" | "openai"
+
+    @property
+    def label(self) -> str:
+        return ("Ollama" if self.kind == "ollama" else "LM Studio / OpenAI-compatible") + f" ({self.url})"
+
+
+def is_local_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def is_cloud_model(name: str) -> bool:
+    n = name.lower()
+    return n.endswith(":cloud") or n.endswith("-cloud") or ":cloud" in n or "-cloud" in n.split(":")[-1]
+
+
+def _get_json(url: str, timeout: float) -> dict:
+    with urllib.request.urlopen(url, timeout=timeout) as r:  # noqa: S310 (loopback only)
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _post_json(url: str, body: dict, timeout: float) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 (loopback only)
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _kind_for(url: str) -> str:
+    return "ollama" if urllib.parse.urlparse(url).port == 11434 else "openai"
+
+
+def detect_endpoint(timeout: float = 1.5) -> Endpoint | None:
+    """Configured endpoint if reachable, else LM Studio, else Ollama."""
+    candidates = [config.AI_ENDPOINT] if config.AI_ENDPOINT else [LMSTUDIO_URL, OLLAMA_URL]
+    for url in candidates:
+        url = url.rstrip("/")
+        if not is_local_url(url):
+            print(f"[AI] Refusing non-local endpoint {url}")
+            continue
+        if list_models(Endpoint(url, _kind_for(url)), timeout=timeout) is not None:
+            return Endpoint(url, _kind_for(url))
+    return None
+
+
+def list_models(ep: Endpoint, timeout: float = 3.0) -> list[str] | None:
+    """Local model ids the endpoint serves (cloud models removed); None if down."""
+    try:
+        if ep.kind == "ollama":
+            data = _get_json(ep.url + "/api/tags", timeout)
+            names = [m.get("name", "") for m in data.get("models", [])]
+        else:
+            data = _get_json(ep.url + "/v1/models", timeout)
+            names = [m.get("id", "") for m in data.get("data", [])]
+    except Exception:
+        return None
+    return [n for n in names if n and not is_cloud_model(n)
+            and "embed" not in n.lower()]
+
+
+def pick_model(ep: Endpoint, models: list[str]) -> str | None:
+    if config.AI_MODEL and config.AI_MODEL in models and not is_cloud_model(config.AI_MODEL):
+        return config.AI_MODEL
+    # Prefer small instruction models when the user hasn't chosen one.
+    for hint in ("e2b", "e4b", "3b", "4b", "1b", "mini", "small"):
+        for m in models:
+            if hint in m.lower():
+                return m
+    return models[0] if models else None
+
+
+def _strip(out: str) -> str:
+    out = out.strip()
+    if "</think>" in out:  # reasoning models that ignore think:false
+        out = out.split("</think>", 1)[1].strip()
+    if len(out) >= 2 and out[0] == out[-1] and out[0] in "\"'“”":
+        out = out[1:-1].strip()
+    return out
+
+
+def chat(ep: Endpoint, model: str, system: str, user: str, timeout: float,
+         max_tokens: int = 1024) -> str:
+    if is_cloud_model(model) or not is_local_url(ep.url):
+        raise ValueError("cloud model or remote endpoint refused")
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    if ep.kind == "ollama":
+        data = _post_json(ep.url + "/api/chat", {
+            "model": model, "messages": msgs, "stream": False, "think": False,
+            "keep_alive": "30m", "options": {"temperature": 0.2, "num_predict": max_tokens},
+        }, timeout)
+        return _strip(data.get("message", {}).get("content", ""))
+    data = _post_json(ep.url + "/v1/chat/completions", {
+        "model": model, "messages": msgs, "temperature": 0.2, "max_tokens": max_tokens,
+        "stream": False,
+    }, timeout)
+    return _strip(data["choices"][0]["message"]["content"])
+
+
+class Rewriter:
+    """Caches the detected endpoint/model; thread-safe."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._ep: Endpoint | None = None
+        self._model: str | None = None
+        self.last_status = "Not checked yet"
+
+    def reset(self) -> None:
+        with self._lock:
+            self._ep, self._model = None, None
+
+    def resolve(self, timeout: float = 1.5) -> tuple[Endpoint, str] | None:
+        with self._lock:
+            if self._ep and self._model:
+                return self._ep, self._model
+        ep = detect_endpoint(timeout)
+        if not ep:
+            self.last_status = "No local AI server found (start LM Studio's server or Ollama)"
+            return None
+        models = list_models(ep) or []
+        model = pick_model(ep, models)
+        if not model:
+            self.last_status = f"{ep.label}: no local models"
+            return None
+        with self._lock:
+            self._ep, self._model = ep, model
+        self.last_status = f"{model} via {ep.label}"
+        return ep, model
+
+    def warm(self) -> None:
+        """Load the model into memory so the first rewrite isn't a 40 s cold start."""
+        r = self.resolve()
+        if r:
+            try:
+                chat(r[0], r[1], "Reply with OK.", "OK", timeout=180, max_tokens=4)
+                print(f"[AI] Warmed {r[1]}")
+            except Exception as e:
+                print(f"[AI] Warm-up failed: {e}")
+
+    def rewrite(self, text: str, instruction: str = "", vocabulary: list[str] | None = None,
+                timeout: float | None = None) -> str:
+        if not text.strip():
+            return text
+        r = self.resolve()
+        if not r:
+            print(f"[AI] Skipped: {self.last_status}")
+            return text
+        ep, model = r
+        system = BASE_PROMPT + "\n\nInstruction: " + (instruction.strip() or DEFAULT_INSTRUCTION)
+        if vocabulary:
+            system += "\nSpell these names/terms exactly like this: " + ", ".join(vocabulary[:100]) + "."
+        try:
+            out = chat(ep, model, system, text, timeout=timeout or float(config.AI_TIMEOUT),
+                       max_tokens=max(256, len(text) * 2))
+        except (urllib.error.URLError, TimeoutError, OSError, KeyError, ValueError) as e:
+            print(f"[AI] Rewrite failed ({e}); pasting original text")
+            self.reset()
+            return text
+        if not out or len(out) > max(400, len(text) * 4):
+            print("[AI] Rewrite looked wrong (empty/too long); pasting original text")
+            return text
+        return out
+
+
+REWRITER = Rewriter()

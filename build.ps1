@@ -46,6 +46,11 @@ if (Test-Path $exe) {
 } else {
     Write-Host "  WARNING: $exe not found." -ForegroundColor Yellow
 }
+$cli = "dist\bolo-cli.exe"
+if (Test-Path $cli) {
+    $cliMB = [math]::Round((Get-Item $cli).Length / 1MB, 1)
+    Write-Host "  CLI   : $cli ($cliMB MB)" -ForegroundColor Green
+}
 
 Write-Host ""
 Write-Host "NOTE: The zero-stt-hinglish model is auto-downloaded on first" -ForegroundColor Yellow

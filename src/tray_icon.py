@@ -15,6 +15,8 @@ class TrayIcon:
         self.on_lang_change = on_lang_change
         self.on_show_gui = None
         self.on_reconnect = None
+        self.on_meeting = None          # start/stop meeting recording
+        self.meeting_active = lambda: False
         self.current_lang_label = "English (India)"
         for label, code in config.SUPPORTED_LANGUAGES.items():
             if code == config.DEFAULT_LANGUAGE:
@@ -54,6 +56,9 @@ class TrayIcon:
             pystray.MenuItem("Dashboard", self._on_dashboard_clicked, default=True),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Language", pystray.Menu(*lang_menu)),
+            pystray.MenuItem(
+                lambda item: "Stop Meeting Recording" if self.meeting_active() else "Record Meeting",
+                self._on_meeting_clicked),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Reconnect Mic", self._on_reconnect_clicked),
             pystray.MenuItem("Exit", self._on_exit_clicked)
@@ -70,6 +75,10 @@ class TrayIcon:
                 print("[Tray] Mic reconnected successfully")
             else:
                 print("[Tray] Mic reconnection failed")
+
+    def _on_meeting_clicked(self, icon: Any, item: Any) -> None:
+        if self.on_meeting:
+            threading.Thread(target=self.on_meeting, daemon=True).start()
 
     def _make_lang_setter(self, label: str, code: str) -> Callable[[Any, Any], None]:
         def set_lang(icon: Any, item: Any) -> None:

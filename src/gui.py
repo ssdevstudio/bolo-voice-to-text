@@ -1,5 +1,6 @@
 import math
 import os
+import threading
 import tkinter.messagebox as messagebox
 from typing import Any, Callable, Optional
 
@@ -7,7 +8,7 @@ import customtkinter as ctk
 import pyperclip
 from PIL import Image, ImageDraw
 
-from . import config
+from . import config, history, meeting_store, modes, text_output
 from .audio_engine import is_whisper_model_downloaded
 from .utils import set_run_on_startup
 
@@ -136,9 +137,15 @@ class NavItem(ctk.CTkFrame):
             self._lbl.configure(text_color=TXT if h else MUT)
 
 class HistoryCard(ctk.CTkFrame):
-    def __init__(self, p: Any, text: str, ts: str, **kw: Any) -> None:
+    def __init__(self, p: Any, text: str, ts: str, entry: Optional[dict] = None, **kw: Any) -> None:
         super().__init__(p, fg_color=CRD, corner_radius=10, border_width=1, border_color=BDR, **kw)
         self.text = text
+        entry = entry or {}
+        meta = [ts] + [str(entry[k]) for k in ("app", "mode", "engine") if entry.get(k)]
+        if entry.get("steps"):
+            meta.append("+".join(entry["steps"]))
+        ts = "  ·  ".join(meta)
+        self._raw = entry.get("raw") or ""
         inn=ctk.CTkFrame(self, fg_color="transparent")
         inn.pack(fill="both", expand=True, padx=16, pady=12)
 
@@ -150,6 +157,12 @@ class HistoryCard(ctk.CTkFrame):
                                      fg_color=CRD2, hover_color=BDR, text_color=TXT,
                                      corner_radius=8, font=_f(11), command=self.copy_text)
         self.copy_btn.pack(pady=4)
+        if self._raw:
+            self.raw_btn = ctk.CTkButton(btn_frame, text="Raw", width=64, height=24,
+                                         fg_color="transparent", hover_color=BDR, text_color=MUT,
+                                         corner_radius=8, font=_f(10), command=self.toggle_raw)
+            self.raw_btn.pack(pady=(0, 4))
+        self._raw_lbl: Optional[Any] = None
 
         # Text and timestamp on the left
         txt_frame = ctk.CTkFrame(inn, fg_color="transparent")
@@ -158,6 +171,16 @@ class HistoryCard(ctk.CTkFrame):
         ctk.CTkLabel(txt_frame, text=text, wraplength=420, justify="left", anchor="w",
                      font=_f(13), text_color=TXT).pack(fill="x")
         ctk.CTkLabel(txt_frame, text=ts, anchor="w", font=_f(10), text_color=MUT).pack(fill="x", pady=(4,0))
+        self._txt_frame = txt_frame
+
+    def toggle_raw(self) -> None:
+        if self._raw_lbl is not None:
+            self._raw_lbl.destroy()
+            self._raw_lbl = None
+            return
+        self._raw_lbl = ctk.CTkLabel(self._txt_frame, text="Raw transcript: " + self._raw, wraplength=420,
+                                     justify="left", anchor="w", font=_f(11), text_color=MUT)
+        self._raw_lbl.pack(fill="x", pady=(4, 0))
 
     def copy_text(self) -> None:
         try:
@@ -209,7 +232,8 @@ class BildGUI(ctk.CTk):
             self._navs.append(item)
         _nav(0, "⌂", "Dashboard",  self._show_dash)
         _nav(1, "⧖", "History",    self._show_hist)
-        _nav(2, "⚙", "Settings",   self._show_sett)
+        _nav(2, "◉", "Meetings",   self._show_meet)
+        _nav(3, "⚙", "Settings",   self._show_sett)
 
         # Spacer
         ctk.CTkFrame(sb, fg_color="transparent").grid(row=3, column=0)
@@ -233,10 +257,13 @@ class BildGUI(ctk.CTk):
         # Build all views — use place() so CTkScrollableFrame renders correctly
         self.dash_v = self._build_dash()
         self.hist_v = self._build_hist()
+        self.meet_v = self._build_meet()
         self.sett_v = self._build_sett()
+        self._views = [self.dash_v, self.hist_v, self.meet_v, self.sett_v]
+        self.app: Any = None  # set by main.BoloApp
 
         # Place all views on top of each other; lift() to switch — no flicker
-        for v in (self.dash_v, self.hist_v, self.sett_v):
+        for v in self._views:
             v.place(in_=self._cont, relx=0, rely=0, relwidth=1, relheight=1)
 
         self._switch(0, self._show_dash)
@@ -254,7 +281,7 @@ class BildGUI(ctk.CTk):
         # Smooth transition: prepare content then lift
         if fn: fn()
         self._active_idx = idx
-        views = [self.dash_v, self.hist_v, self.sett_v]
+        views = self._views
 
         # Lifting with a tiny delay ensures the UI thread is free to render properly
         self.after(10, lambda: views[idx].lift())
@@ -263,20 +290,23 @@ class BildGUI(ctk.CTk):
         if e and e.widget is not self:
             return
         try:
-            views = [self.dash_v, self.hist_v, self.sett_v]
-            views[self._active_idx].lift()
+            self._views[self._active_idx].lift()
         except OSError: pass
 
     def _show_dash(self) -> None:
         # Refresh dynamic dashboard labels (hotkey may have changed elsewhere)
         try:
-            self.hotkey_lbl.configure(text=f"Hold  {config.ACTIVATION_KEY.upper()}  to record")
+            self.refresh_hotkey_hint()
             self.update_engine_info()
         except Exception:
             pass
 
     def _show_hist(self) -> None: self.refresh_history()
     def _show_sett(self) -> None:
+        if not getattr(self, "_sett_loaded", False):
+            self._sett_loaded = True
+            self._load_mics()
+            self.refresh_ai_models()
         self.refresh_download_button()
         self._toggle_whisper_ui(config.TRANSCRIPTION_ENGINE)
         self.update_model_description()
@@ -285,7 +315,22 @@ class BildGUI(ctk.CTk):
     # public aliases used by main.py
     def show_dashboard(self) -> None: self._switch(0, self._show_dash)
     def show_history(self) -> None:   self._switch(1, self._show_hist)
-    def show_settings(self) -> None:  self._switch(2, self._show_sett)
+    def show_meetings(self) -> None:  self._switch(2, self._show_meet)
+    def show_settings(self) -> None:  self._switch(3, self._show_sett)
+    def _show_meet(self) -> None:     self.refresh_meetings()
+
+    def refresh_history_if_visible(self) -> None:
+        if getattr(self, "_active_idx", -1) == 1:
+            self.refresh_history()
+
+    def set_live_text(self, text: str) -> None:
+        self.live_lbl.configure(text=(text if len(text) < 160 else "…" + text[-159:]))
+
+    def show_update_banner(self, version: str, url: str) -> None:
+        import webbrowser
+        self.update_lbl.configure(text=f"Bolo {version} is available — click to download")
+        self.update_lbl.bind("<Button-1>", lambda e: webbrowser.open(url))
+        self.update_bar.pack(fill="x", after=self._dash_hdr)
 
     # ── Dashboard ─────────────────────────────────────────────────────────
     def _build_dash(self) -> Any:
@@ -296,6 +341,10 @@ class BildGUI(ctk.CTk):
         hdr.pack(fill="x"); hdr.pack_propagate(False)
         ctk.CTkFrame(hdr, height=1, fg_color=BDR).pack(fill="x", side="bottom")
         ctk.CTkLabel(hdr, text="Dashboard", font=_f(13,"bold"), text_color=TXT).pack(side="left", padx=20)
+        self._dash_hdr = hdr
+        self.update_bar = ctk.CTkFrame(v, fg_color="#10281e", corner_radius=0, height=30)
+        self.update_lbl = ctk.CTkLabel(self.update_bar, text="", font=_f(11), text_color=SUCCESS, cursor="hand2")
+        self.update_lbl.pack(pady=4)
         self.status_badge = ctk.CTkLabel(hdr, text="  ●  Idle  ", font=_f(10),
             text_color=MUT, fg_color=CRD, corner_radius=6)
         self.status_badge.pack(side="right", padx=(8, 16), pady=8)
@@ -325,6 +374,9 @@ class BildGUI(ctk.CTk):
 
         self.engine_info_label = ctk.CTkLabel(box, text="", font=_f(10), text_color=MUT)
         self.engine_info_label.pack()
+        self.live_lbl = ctk.CTkLabel(box, text="", font=_f(12), text_color=TXT,
+                                     wraplength=460, justify="center")
+        self.live_lbl.pack(pady=(6, 0))
 
         self.waveform = WaveformCanvas(box, width=260, height=40, bg=BG)
         self.waveform.pack(pady=(10,24))
@@ -362,6 +414,26 @@ class BildGUI(ctk.CTk):
             corner_radius=8, font=_f(11), height=30, command=self.clear_history)
         self.clear_btn.pack(side="right", padx=14, pady=7)
 
+        keep_vals = ["1 day", "7 days", "30 days", "90 days"]
+        cur_keep = f"{config.HISTORY_RETENTION_DAYS} day" + ("" if config.HISTORY_RETENTION_DAYS == 1 else "s")
+        if cur_keep not in keep_vals:
+            keep_vals.append(cur_keep)
+        self.retention_option = ctk.CTkOptionMenu(hdr, values=keep_vals, command=self.change_retention,
+            fg_color=CRD2, button_color=CRD2, button_hover_color=BDR,
+            dropdown_fg_color=SB, dropdown_hover_color=CRD2, dropdown_text_color=TXT,
+            text_color=MUT, corner_radius=8, font=_f(11), dropdown_font=_f(11), width=92, height=30)
+        self.retention_option.set(cur_keep)
+        self.retention_option.pack(side="right", pady=7)
+        ctk.CTkLabel(hdr, text="Keep", font=_f(11), text_color=MUT).pack(side="right", padx=(0, 6))
+
+        # Search (Hex-style searchable History)
+        self.history_search = ctk.CTkEntry(v, placeholder_text="Search history…",
+            fg_color=CRD, border_color=BDR, text_color=TXT, corner_radius=8,
+            font=_f(12), height=32)
+        self.history_search.pack(fill="x", padx=14, pady=(12, 0))
+        self._search_job: Optional[str] = None
+        self.history_search.bind("<KeyRelease>", self._on_history_search)
+
         # Scrollable area — pack with fill+expand so it sizes correctly
         self.history_scroll = ctk.CTkScrollableFrame(v,
             fg_color=BG, corner_radius=0,
@@ -369,6 +441,112 @@ class BildGUI(ctk.CTk):
             scrollbar_button_hover_color=BDR)
         self.history_scroll.pack(fill="both", expand=True, padx=14, pady=12)
         return v
+
+    # ── Meetings ──────────────────────────────────────────────────────────
+    def _build_meet(self) -> Any:
+        v = ctk.CTkFrame(self._cont, corner_radius=0, fg_color=BG)
+        hdr = ctk.CTkFrame(v, fg_color=SB, corner_radius=0, height=44)
+        hdr.pack(fill="x"); hdr.pack_propagate(False)
+        ctk.CTkFrame(hdr, height=1, fg_color=BDR).pack(fill="x", side="bottom")
+        ctk.CTkLabel(hdr, text="Meetings", font=_f(13, "bold"), text_color=TXT).pack(side="left", padx=20)
+        self.meet_btn = ctk.CTkButton(hdr, text="●  Record Meeting", width=150, height=30,
+            fg_color=ACC, hover_color=ACC2, text_color="white", corner_radius=8, font=_f(11),
+            command=self._toggle_meeting)
+        self.meet_btn.pack(side="right", padx=14, pady=7)
+        self.meet_timer = ctk.CTkLabel(hdr, text="", font=_f(11), text_color=ACC)
+        self.meet_timer.pack(side="right")
+
+        ctk.CTkLabel(v, text=("Records your mic (You) and what your PC plays — the other people "
+                              "on the call (Them) — then writes a You/Them transcript on this PC. "
+                              "With AI rewrite on, a local model adds a title, summary and chapters."),
+                     font=_f(11), text_color=MUT, wraplength=600, justify="left", anchor="w"
+                     ).pack(fill="x", padx=18, pady=(10, 0))
+        self.meet_search = ctk.CTkEntry(v, placeholder_text="Search transcripts…",
+            fg_color=CRD, border_color=BDR, text_color=TXT, corner_radius=8, font=_f(12), height=32)
+        self.meet_search.pack(fill="x", padx=14, pady=(10, 0))
+        self.meet_search.bind("<Return>", lambda e: self.refresh_meetings())
+        self.meet_search.bind("<KeyRelease>", lambda e: self.refresh_meetings()
+                              if not self.meet_search.get().strip() else None)
+        self.meet_scroll = ctk.CTkScrollableFrame(v, fg_color=BG, corner_radius=0,
+            scrollbar_button_color=CRD2, scrollbar_button_hover_color=BDR)
+        self.meet_scroll.pack(fill="both", expand=True, padx=14, pady=12)
+        return v
+
+    def _toggle_meeting(self) -> None:
+        if not self.app:
+            return
+        res = self.app.toggle_meeting()
+        if not res.get("ok") and res.get("error"):
+            messagebox.showerror("Meetings", res["error"])
+        self.refresh_meetings()
+
+    def _tick_meeting(self) -> None:
+        rec = self.app is not None and self.app.meetings.is_recording
+        if rec:
+            sec = int(self.app.meetings.elapsed())
+            self.meet_timer.configure(text=f"● REC {sec // 60:02d}:{sec % 60:02d}   ")
+            self.after(1000, self._tick_meeting)
+        else:
+            self.meet_timer.configure(text="")
+
+    def refresh_meetings(self) -> None:
+        rec = self.app is not None and self.app.meetings.is_recording
+        self.meet_btn.configure(text="■  Stop Recording" if rec else "●  Record Meeting",
+                                fg_color="#7a1010" if rec else ACC)
+        if rec:
+            self._tick_meeting()
+        for w in self.meet_scroll.winfo_children():
+            w.destroy()
+        q = self.meet_search.get().strip()
+        if q:
+            hits = meeting_store.search(q, limit=30)
+            if not hits:
+                ctk.CTkLabel(self.meet_scroll, text=f"No matches for “{q}”.", font=_f(14),
+                             text_color=MUT).pack(pady=60)
+            for h in hits:
+                c = ctk.CTkFrame(self.meet_scroll, fg_color=CRD, corner_radius=10, border_width=1, border_color=BDR)
+                c.pack(fill="x", pady=4)
+                ctk.CTkLabel(c, text=f"{h['title']}  ·  {h['speaker']}", font=_f(11, "bold"),
+                             text_color=TXT, anchor="w").pack(fill="x", padx=14, pady=(8, 0))
+                ctk.CTkLabel(c, text=h["snippet"], font=_f(12), text_color=TXT, wraplength=520,
+                             justify="left", anchor="w").pack(fill="x", padx=14, pady=(2, 8))
+                c.bind("<Button-1>", lambda e, mid=h["meeting_id"]: self._open_meeting(mid))
+            return
+        ms = meeting_store.list_meetings()
+        if not ms:
+            ctk.CTkLabel(self.meet_scroll, text="No meetings yet.", font=_f(14), text_color=MUT).pack(pady=60)
+            return
+        for m in ms:
+            c = ctk.CTkFrame(self.meet_scroll, fg_color=CRD, corner_radius=10, border_width=1, border_color=BDR)
+            c.pack(fill="x", pady=5)
+            inn = ctk.CTkFrame(c, fg_color="transparent")
+            inn.pack(fill="x", padx=14, pady=10)
+            bf = ctk.CTkFrame(inn, fg_color="transparent")
+            bf.pack(side="right")
+            for label, fn in (("Open", lambda mid=m["id"]: self._open_meeting(mid)),
+                              ("Folder", lambda mid=m["id"]: os.startfile(meeting_store.meeting_path(mid)))):
+                ctk.CTkButton(bf, text=label, width=64, height=26, fg_color=CRD2, hover_color=BDR,
+                              text_color=TXT, corner_radius=8, font=_f(11), command=fn).pack(side="left", padx=2)
+            tf = ctk.CTkFrame(inn, fg_color="transparent")
+            tf.pack(side="left", fill="x", expand=True)
+            ctk.CTkLabel(tf, text=meeting_store.title_of(m), font=_f(13, "bold"), text_color=TXT,
+                         anchor="w").pack(fill="x")
+            dur = int(m.get("duration") or 0)
+            status = m.get("status", "")
+            color = {"done": MUT, "failed": ERROR}.get(status, "#f59e0b")
+            n = len(m.get("segments", []))
+            ctk.CTkLabel(tf, text=f"{m.get('started', '')}  ·  {dur // 60}m {dur % 60}s  ·  {status}"
+                         + (f"  ·  {n} lines" if n else ""), font=_f(10), text_color=color,
+                         anchor="w").pack(fill="x")
+            summ = (m.get("notes") or {}).get("summary", "")
+            if summ:
+                ctk.CTkLabel(tf, text=summ[:300], font=_f(11), text_color=MUT, wraplength=440,
+                             justify="left", anchor="w").pack(fill="x", pady=(4, 0))
+
+    def _open_meeting(self, mid: str) -> None:
+        p = os.path.join(meeting_store.meeting_path(mid), "transcript.md")
+        if os.path.exists(p):
+            os.startfile(p)
 
     # ── Settings ──────────────────────────────────────────────────────────
     def _build_sett(self) -> Any:
@@ -438,6 +616,21 @@ class BildGUI(ctk.CTk):
         self.longpress_option = opt(r2b, lp_choices, self.change_longpress,
                                      f"{int(config.LONG_PRESS_THRESHOLD * 1000)}ms", w=120)
 
+        r2c = row(c1, "Shortcut Mode", "Hold: hold to talk. Toggle: tap to start, tap again to finish, Esc to cancel.")
+        self.mode_option = opt(r2c, ["Hold", "Toggle"], self.change_shortcut_mode,
+                               config.SHORTCUT_MODE.capitalize(), w=120)
+
+        r2d = row(c1, "Paste Last Dictation", "Press Ctrl+Alt+V to paste your last dictation again.")
+        self.paste_last_switch = sw(r2d, self.toggle_paste_last, config.PASTE_LAST_ENABLED)
+
+        r2e = row(c1, "Double-Tap to Lock", "Hold mode: tap the key twice quickly to record hands-free; tap again to finish, Esc cancels.")
+        self.double_tap_switch = sw(r2e, lambda: self._bool_setting("DOUBLE_TAP_LOCK", self.double_tap_switch, "double_tap"),
+                                    config.DOUBLE_TAP_LOCK)
+
+        r2f = row(c1, "Annotate (Ctrl+Alt+A)", "Freeze the screen, draw on it while you talk. Saves the picture + your note, copies the picture.")
+        self.annotate_switch = sw(r2f, lambda: self._bool_setting("ANNOTATE_ENABLED", self.annotate_switch, "annotate"),
+                                  config.ANNOTATE_ENABLED)
+
         r3 = row(c1, "Beep Sounds", "Audio feedback when recording starts and stops.", last=True)
         self.beep_switch = sw(r3, self.toggle_beeps, config.BEEP_ON_START)
 
@@ -495,8 +688,59 @@ class BildGUI(ctk.CTk):
                    last=True)
         self.spoken_cmd_switch = sw(r_sc, self.toggle_spoken_commands, config.SPOKEN_COMMANDS)
 
+        # ── Words card (Hex-style vocabulary + replacements) ─────────────
+        c_words = grp("WORDS")
+        r_voc = row(c_words, "Vocabulary",
+                    "Names and terms Bolo should know. Whisper listens for them; every engine fixes their spelling.")
+        self.vocab_btn = ctk.CTkButton(r_voc, text="Edit", width=72, height=28,
+            fg_color=CRD2, hover_color=BDR, text_color=TXT, corner_radius=8, font=_f(11),
+            command=self.edit_vocabulary)
+        self.vocab_btn.pack(side="right", padx=(12, 0))
+        r_rep = row(c_words, "Text Replacements",
+                    'Rewrite phrases in every dictation, e.g. "mera email => me@example.com". Empty output deletes.',
+                    last=True)
+        self.repl_btn = ctk.CTkButton(r_rep, text="Edit", width=72, height=28,
+            fg_color=CRD2, hover_color=BDR, text_color=TXT, corner_radius=8, font=_f(11),
+            command=self.edit_replacements)
+        self.repl_btn.pack(side="right", padx=(12, 0))
+        self._refresh_words_buttons()
+
+        # ── Output modes card ───────────────────────────────────────────
+        c_modes = grp("OUTPUT MODES (PER APP)")
+        r_modes = row(c_modes, "Modes",
+                      "Different steps per app or website: remove fillers, de-duplicate words, your own script, AI rewrite.",
+                      last=True)
+        ctk.CTkButton(r_modes, text="Edit", width=72, height=28, fg_color=CRD2, hover_color=BDR,
+                      text_color=TXT, corner_radius=8, font=_f(11), command=self.edit_modes
+                      ).pack(side="right", padx=(12, 0))
+
+        # ── AI rewrite card ─────────────────────────────────────────────
+        c_ai = grp("AI REWRITE (LOCAL MODEL)")
+        r_ai = row(c_ai, "Rewrite with Local AI",
+                   "Modes with ai = yes are cleaned up by a model running on this PC (LM Studio or Ollama). Cloud models are never used.")
+        self.ai_switch = sw(r_ai, lambda: self._bool_setting("AI_ENABLED", self.ai_switch, "ai"), config.AI_ENABLED)
+        r_aim = row(c_ai, "Model", "Pick from the local models your LM Studio / Ollama server offers.")
+        self.ai_model_option = opt(r_aim, [config.AI_MODEL or "Auto (smallest)"], self.change_ai_model,
+                                   config.AI_MODEL or "Auto (smallest)", w=230)
+        ctk.CTkButton(r_aim, text="↻", width=30, height=28, fg_color=CRD2, hover_color=BDR, text_color=TXT,
+                      corner_radius=8, font=_f(12), command=self.refresh_ai_models).pack(side="right", padx=(8, 0))
+        r_ait = row(c_ai, "Time Limit", "If the model is slower than this, Bolo pastes the text without the rewrite.")
+        opt(r_ait, ["5s", "10s", "20s", "30s", "60s"], self.change_ai_timeout, f"{int(config.AI_TIMEOUT)}s", w=100)
+        aib = ctk.CTkFrame(c_ai, fg_color="transparent")
+        aib.pack(fill="x", padx=18, pady=(10, 14))
+        ctk.CTkButton(aib, text="Test", width=72, height=28, fg_color=ACC, hover_color=ACC2, text_color="white",
+                      corner_radius=8, font=_f(11), command=self.test_ai).pack(side="left")
+        self.ai_status = ctk.CTkLabel(aib, text="", font=_f(10), text_color=MUT, wraplength=440, justify="left")
+        self.ai_status.pack(side="left", padx=10)
+
         # ── Audio card ──────────────────────────────────────────────────
         c4 = grp("AUDIO QUALITY")
+        r_mic = row(c4, "Microphone", "Which microphone Bolo listens to.")
+        self.mic_option = opt(r_mic, ["Windows default"], self.change_mic,
+                              config.INPUT_DEVICE or "Windows default", w=230)
+        r_lp = row(c4, "Live Preview", "Show words while you speak (Whisper engine; uses extra CPU/GPU).")
+        self.live_switch = sw(r_lp, lambda: self._bool_setting("LIVE_PREVIEW", self.live_switch, None),
+                              config.LIVE_PREVIEW)
         r6 = row(c4, "Auto Sensitivity", "Automatically adjust microphone threshold for background noise.")
         self.auto_energy_switch = sw(r6, self.toggle_auto_energy, config.AUTO_ENERGY_THRESHOLD)
 
@@ -505,6 +749,19 @@ class BildGUI(ctk.CTk):
 
         r8 = row(c4, "End Buffer (Post-roll)", "Keeps recording longer after release to prevent cutting last words.", last=True)
         opt(r8, ["0.2s", "0.5s", "0.8s", "1.0s"], self.change_post_roll, f"{config.POST_ROLL_SECONDS}s", w=100)
+
+        # ── Advanced card ───────────────────────────────────────────────
+        c_adv = grp("ADVANCED")
+        r_api = row(c_adv, "Local API + bolo-cli",
+                    f"Lets your own tools and bolo-cli use Bolo on 127.0.0.1:{config.API_PORT} (token-protected).")
+        self.api_switch = sw(r_api, lambda: self._bool_setting("API_ENABLED", self.api_switch, "api"),
+                             config.API_ENABLED)
+        r_mcp = row(c_adv, "MCP Server", 'Give AI assistants your meetings, read-only: {"command": "bolo-cli", "args": ["mcp"]}')
+        ctk.CTkButton(r_mcp, text="Copy", width=64, height=28, fg_color=CRD2, hover_color=BDR, text_color=TXT,
+                      corner_radius=8, font=_f(11), command=self._copy_mcp_config).pack(side="right", padx=(12, 0))
+        r_upd = row(c_adv, "Check for Updates", "Once a day, ask GitHub whether a newer Bolo release exists.", last=True)
+        self.update_switch = sw(r_upd, lambda: self._bool_setting("CHECK_UPDATES", self.update_switch, None),
+                                config.CHECK_UPDATES)
 
         # Reset button
         ctk.CTkButton(sc, text="Reset to Defaults",
@@ -520,6 +777,7 @@ class BildGUI(ctk.CTk):
         if state == "listening":
             self.mic_orb.start(); self.waveform.color=ACC; self.waveform.start()
             self.status_lbl.configure(text="Listening…", text_color=ACC)
+            self.live_lbl.configure(text="")
             self.status_badge.configure(text="  ●  Recording  ", text_color=ACC, fg_color="#2a0610")
         elif state == "processing":
             self.mic_orb.processing(); self.waveform.stop()
@@ -546,19 +804,31 @@ class BildGUI(ctk.CTk):
                 break
 
     # ── History ───────────────────────────────────────────────────────────
+    def _on_history_search(self, _e: Optional[Any] = None) -> None:
+        if self._search_job:
+            self.after_cancel(self._search_job)
+        self._search_job = self.after(200, self.refresh_history)
+
     def refresh_history(self) -> None:
+        self._search_job = None
         items = config.atomic_json_read(config._get_history_path(), default=[])
         if not isinstance(items, list):
             items = []
+        query = self.history_search.get().strip().lower() if hasattr(self, "history_search") else ""
+        total = len(items)
+        if query:
+            words = query.split()
+            items = history.search(query, items)
 
         for w in self.history_scroll.winfo_children():
             w.destroy()
         if not items:
-            ctk.CTkLabel(self.history_scroll, text="No transcriptions yet.",
+            msg = f"No matches for “{query}”." if query and total else "No transcriptions yet."
+            ctk.CTkLabel(self.history_scroll, text=msg,
                 font=_f(14), text_color=MUT).pack(pady=60)
             return
-        for e in reversed(items):
-            HistoryCard(self.history_scroll, e.get("text", ""), e.get("time", "")).pack(fill="x", pady=5)
+        for e in reversed(items[-200:]):  # newest first; cap widgets for speed
+            HistoryCard(self.history_scroll, e.get("text", ""), e.get("time", ""), e).pack(fill="x", pady=5)
 
     def clear_history(self) -> None:
         if not messagebox.askyesno("Clear History", "Delete all transcription history?\n\nThis cannot be undone."):
@@ -580,7 +850,180 @@ class BildGUI(ctk.CTk):
             self.hotkey_option.set(config.ACTIVATION_KEY)
             return
         self.on_settings_change("hotkey", choice)
-        self.hotkey_lbl.configure(text=f"Hold  {choice.upper()}  to record")
+        self.refresh_hotkey_hint()
+
+    def refresh_hotkey_hint(self) -> None:
+        key = config.ACTIVATION_KEY.upper()
+        if config.SHORTCUT_MODE == "toggle":
+            self.hotkey_lbl.configure(text=f"Tap  {key}  to start / stop")
+        else:
+            self.hotkey_lbl.configure(text=f"Hold  {key}  to record")
+
+    def change_shortcut_mode(self, choice: str) -> None:
+        mode = choice.lower()
+        if not config.save_setting("SHORTCUT_MODE", mode):
+            self.mode_option.set(config.SHORTCUT_MODE.capitalize())
+            return
+        self.on_settings_change("shortcut_mode", mode)
+
+    def toggle_paste_last(self) -> None:
+        v = bool(self.paste_last_switch.get())
+        if not config.save_setting("PASTE_LAST_ENABLED", v):
+            self._flash_save_error("PASTE_LAST_ENABLED", self.paste_last_switch, v)
+            return
+        self.on_settings_change("paste_last", v)
+
+    def change_retention(self, choice: str) -> None:
+        try:
+            days = int(choice.split()[0])
+        except (ValueError, IndexError):
+            return
+        if config.save_setting("HISTORY_RETENTION_DAYS", days):
+            from .utils import purge_old_history
+            purge_old_history(days)
+            self.refresh_history()
+
+    def _bool_setting(self, key: str, switch: Any, event: Optional[str]) -> None:
+        v = bool(switch.get())
+        if not config.save_setting(key, v):
+            self._flash_save_error(key, switch, v)
+            return
+        if event:
+            self.on_settings_change(event, v)
+
+    def change_mic(self, choice: str) -> None:
+        name = "" if choice == "Windows default" else choice
+        if config.save_setting("INPUT_DEVICE", name):
+            self.on_settings_change("mic", name)
+
+    def _load_mics(self) -> None:
+        def work() -> None:
+            try:
+                from .audio_engine import AudioEngine
+                names = ["Windows default"] + AudioEngine.list_input_devices()
+            except Exception:
+                names = ["Windows default"]
+            self.after(0, lambda: self.mic_option.configure(values=names))
+        threading.Thread(target=work, daemon=True).start()
+
+    def change_ai_model(self, choice: str) -> None:
+        name = "" if choice.startswith("Auto") else choice
+        if config.save_setting("AI_MODEL", name):
+            from .ai_rewrite import REWRITER
+            REWRITER.reset()
+
+    def change_ai_timeout(self, choice: str) -> None:
+        config.save_setting("AI_TIMEOUT", float(choice.rstrip("s")))
+
+    def refresh_ai_models(self) -> None:
+        self.ai_status.configure(text="Looking for LM Studio / Ollama…", text_color=MUT)
+
+        def work() -> None:
+            from . import ai_rewrite
+            ep = ai_rewrite.detect_endpoint()
+            models = ai_rewrite.list_models(ep) if ep else None
+            def done() -> None:
+                if not ep or models is None:
+                    self.ai_status.configure(
+                        text="No local AI server. Open LM Studio → Developer → Start Server, or start Ollama.",
+                        text_color="#f59e0b")
+                    return
+                self.ai_model_option.configure(values=["Auto (smallest)"] + models)
+                self.ai_status.configure(text=f"{ep.label}: {len(models)} local model(s)", text_color=SUCCESS)
+            self.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def test_ai(self) -> None:
+        self.ai_status.configure(text="Testing… (first run loads the model, can take ~40 s)", text_color=MUT)
+        sample = "um toh kal ki meeting me hum log ne decide kiya ki uh project friday tak ship karenge"
+
+        def work() -> None:
+            import time as _t
+            from .ai_rewrite import REWRITER
+            REWRITER.reset()
+            t0 = _t.time()
+            out = REWRITER.rewrite(sample, timeout=180)
+            dt = _t.time() - t0
+            ok = out != sample
+            msg = (f"{REWRITER.last_status} — {dt:.1f}s\n“{out}”" if ok else REWRITER.last_status)
+            self.after(0, lambda: self.ai_status.configure(text=msg, text_color=SUCCESS if ok else "#f59e0b"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _copy_mcp_config(self) -> None:
+        import json as _json
+        cfg = {"mcpServers": {"bolo": {"command": "bolo-cli", "args": ["mcp"]}}}
+        pyperclip.copy(_json.dumps(cfg, indent=2))
+        self.status_lbl.configure(text="MCP config copied", text_color=SUCCESS)
+        self.after(2000, lambda: self.status_lbl.configure(text="Ready to transcribe", text_color=TXT))
+
+    def edit_modes(self) -> None:
+        def save(text: str) -> bool:
+            err = modes.save_modes_text(text)
+            if err:
+                messagebox.showerror("Output Modes", err)
+                return False
+            return True
+        self._open_text_editor(
+            "Output Modes",
+            "One [section] per mode. apps = exe names (chrome.exe) or title:<words in the window title>. "
+            "fillers / dedupe / ai = yes|no. ai_prompt = what the local AI should do. "
+            "script = a command that reads the text on stdin and prints the new text. [Default] runs everywhere else.",
+            modes.load_modes_text(), save)
+
+    # ── Words editors ─────────────────────────────────────────────────────
+    def _refresh_words_buttons(self) -> None:
+        n_v, n_r = len(text_output.load_vocabulary()), len(text_output.load_replacements())
+        self.vocab_btn.configure(text=f"Edit ({n_v})" if n_v else "Edit")
+        self.repl_btn.configure(text=f"Edit ({n_r})" if n_r else "Edit")
+
+    def _open_text_editor(self, title: str, hint: str, initial: str,
+                          on_save: Callable[[str], bool]) -> None:
+        win = ctk.CTkToplevel(self)
+        win.title(title)
+        win.geometry("520x460")
+        win.configure(fg_color=BG)
+        win.transient(self)
+        win.after(50, win.grab_set)
+        ctk.CTkLabel(win, text=title, font=_f(15, "bold"), text_color=TXT, anchor="w").pack(fill="x", padx=18, pady=(16, 2))
+        ctk.CTkLabel(win, text=hint, font=_f(11), text_color=MUT, anchor="w", justify="left",
+                     wraplength=480).pack(fill="x", padx=18)
+        box = ctk.CTkTextbox(win, fg_color=CRD, border_color=BDR, border_width=1, text_color=TXT,
+                             corner_radius=10, font=ctk.CTkFont(family="Consolas", size=13))
+        box.pack(fill="both", expand=True, padx=18, pady=12)
+        box.insert("1.0", initial)
+        bar = ctk.CTkFrame(win, fg_color="transparent")
+        bar.pack(fill="x", padx=18, pady=(0, 16))
+        status = ctk.CTkLabel(bar, text="", font=_f(11), text_color=MUT)
+        status.pack(side="left")
+
+        def save() -> None:
+            if on_save(box.get("1.0", "end")):
+                self._refresh_words_buttons()
+                win.destroy()
+            else:
+                status.configure(text="Could not save — check the log.", text_color=ERROR)
+
+        ctk.CTkButton(bar, text="Save", width=90, fg_color=ACC, hover_color=ACC2, text_color="white",
+                      corner_radius=8, font=_f(12), command=save).pack(side="right")
+        ctk.CTkButton(bar, text="Cancel", width=90, fg_color=CRD2, hover_color=BDR, text_color=TXT,
+                      corner_radius=8, font=_f(12), command=win.destroy).pack(side="right", padx=8)
+
+    def edit_vocabulary(self) -> None:
+        self._open_text_editor(
+            "Vocabulary",
+            "One name or term per line (max 500). Whisper reads them while transcribing, "
+            "and Bolo fixes their spelling/casing in every engine's output — e.g. GitHub, WhatsApp, Sharma ji.",
+            "\n".join(text_output.load_vocabulary()),
+            lambda t: text_output.save_vocabulary(t.splitlines()))
+
+    def edit_replacements(self) -> None:
+        self._open_text_editor(
+            "Text Replacements",
+            "One rule per line:  phrase => output.  Case-insensitive, whole words only, longest match wins. "
+            "Leave the output empty to delete a filler (um =>). Use \\n for a new line. Lines starting with # are ignored.",
+            text_output.format_replacement_lines(text_output.load_replacements()) or
+            "# examples\n# mera email => me@example.com\n# um =>\n",
+            lambda t: text_output.save_replacements(text_output.parse_replacement_lines(t)))
 
     def _show_hotkey_error(self, invalid_choice: str) -> None:
         """Show error message when hotkey validation fails."""
@@ -774,6 +1217,19 @@ class BildGUI(ctk.CTk):
         self.hotkey_option.set(config.ACTIVATION_KEY)
         self.longpress_option.set(f"{int(config.LONG_PRESS_THRESHOLD * 1000)}ms")
         (self.beep_switch.select if config.BEEP_ON_START else self.beep_switch.deselect)()
+        (self.paste_last_switch.select if config.PASTE_LAST_ENABLED else self.paste_last_switch.deselect)()
+        self.mode_option.set(config.SHORTCUT_MODE.capitalize())
+        for sw_, val in ((self.double_tap_switch, config.DOUBLE_TAP_LOCK), (self.annotate_switch, config.ANNOTATE_ENABLED),
+                         (self.live_switch, config.LIVE_PREVIEW), (self.ai_switch, config.AI_ENABLED),
+                         (self.api_switch, config.API_ENABLED), (self.update_switch, config.CHECK_UPDATES)):
+            (sw_.select if val else sw_.deselect)()
+        self.mic_option.set("Windows default")
+        self.ai_model_option.set("Auto (smallest)")
+        for ev, val in (("double_tap", config.DOUBLE_TAP_LOCK), ("annotate", config.ANNOTATE_ENABLED),
+                        ("ai", config.AI_ENABLED), ("api", config.API_ENABLED), ("mic", "")):
+            self.on_settings_change(ev, val)
+        self.on_settings_change("shortcut_mode", config.SHORTCUT_MODE)
+        self.on_settings_change("paste_last", config.PASTE_LAST_ENABLED)
         (self.startup_switch.select if config.RUN_ON_STARTUP else self.startup_switch.deselect)()
         (self.auto_energy_switch.select if config.AUTO_ENERGY_THRESHOLD else self.auto_energy_switch.deselect)()
         (self.auto_punct_switch.select if config.AUTO_PUNCTUATION else self.auto_punct_switch.deselect)()
@@ -788,7 +1244,7 @@ class BildGUI(ctk.CTk):
         self._toggle_whisper_ui(config.TRANSCRIPTION_ENGINE)
         self.update_engine_info()
         self.update_model_description()
-        self.hotkey_lbl.configure(text=f"Hold  {config.ACTIVATION_KEY.upper()}  to record")
+        self.refresh_hotkey_hint()
         # Sync OS-level state that doesn't live in settings.json
         set_run_on_startup(config.APP_NAME, config.RUN_ON_STARTUP)
         self.on_settings_change("hotkey", config.ACTIVATION_KEY)

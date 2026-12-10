@@ -67,17 +67,51 @@ install `requirements-convert.txt` only if you need to convert a new STT model).
 
 | Area              | Details                                                          |
 |-------------------|------------------------------------------------------------------|
-| Hotkey            | Configurable (default Right Alt); 100–1000 ms long-press         |
+| Hotkey            | Configurable (default Right Alt); 100–1000 ms long-press. **Hold** or **Toggle** mode (tap to start/stop, Esc cancels); Alt+Tab-style chords never trigger recording |
+| Double-tap lock   | Hold mode: tap twice quickly → hands-free recording; tap again to finish, Esc cancels (Esc is swallowed) |
+| Paste Last        | `Ctrl+Alt+V` pastes your last dictation again (survives restarts) |
+| Output Modes      | Per-app / per-website steps (`modes.ini`): filler removal, de-dupe, your own script, local AI rewrite |
+| Local AI rewrite  | LM Studio or Ollama on 127.0.0.1 — cloud models are never used; on timeout the raw text is pasted |
+| Live preview      | Words appear while you speak (Whisper engine, optional)          |
+| Microphone picker | Choose which mic Bolo listens to                                  |
+| Meetings          | Records your mic (You) + PC audio via WASAPI loopback (Them) → local You/Them transcript, AI title/summary/chapters |
+| Annotate          | `Ctrl+Alt+A`: freeze the screen, draw while you talk → PNG + note, image copied |
+| CLI / API / MCP   | `bolo-cli` (transcribe, dictation, history, meetings), token-protected local API, read-only MCP server for meetings |
+| Updates           | Daily check of GitHub releases (optional)                          |
+| Vocabulary        | Names/terms list — fed to Whisper as a prompt, and their spelling/casing is fixed in every engine's output |
+| Text replacements | `phrase => output` rules (case-insensitive, whole words, longest match wins; empty output deletes fillers like "um") |
 | Languages         | Hinglish, English (India), Hindi, Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam, Odia, Punjabi |
 | Engines           | Google Speech (cloud) and Whisper / Zero-STT-Hinglish (local)    |
 | Injection         | Clipboard paste (multi-line / unicode) or direct keystroke type  |
 | Spoken commands   | "comma", "full stop", "new line", "question mark" etc.           |
 | GUI               | Modern customtkinter dashboard + pystray tray                    |
 | Onboarding        | First-run 4-page wizard (welcome / mic test / language / practice) |
-| Persistence       | Atomic JSON IO with per-path locks; settings + history in `%APPDATA%\Bolo\` |
+| History           | Searchable; kept 1 / 7 / 30 / 90 days (you choose)                |
+| Persistence       | Atomic JSON IO with per-path locks; settings, history, `vocabulary.json`, `replacements.json` in `%APPDATA%\Bolo\` |
 | Auto-startup      | Optional Windows Run-on-Startup registry entry                    |
 
 ---
+
+## Command line, local API and MCP
+
+`dist\bolo-cli.exe` is a small console companion to `Bolo.exe`:
+
+```powershell
+bolo-cli transcribe meeting.m4a --language en-IN   # WAV/MP3/M4A/MP4/OGG/WebM/FLAC
+bolo-cli status
+bolo-cli dictation toggle        # start | stop | toggle | cancel
+bolo-cli paste-last
+bolo-cli history invoice
+bolo-cli meetings list | show <id> | search budget | start | stop
+bolo-cli mcp                     # MCP server over stdio
+```
+
+Commands that need the app use its local API (`127.0.0.1:47821`, bearer token in
+`%APPDATA%\Bolo\api.json`) and start Bolo minimised if needed. `mcp` and
+`meetings list/show/search` read local files and work without the app.
+MCP client config: `{"mcpServers": {"bolo": {"command": "bolo-cli", "args": ["mcp"]}}}`
+— tools `list_meetings`, `search_transcripts`, `get_transcript`,
+`get_meeting_notes`, `get_chapters`; resources `bolo-meeting://<id>`.
 
 ## Architecture
 
@@ -88,12 +122,26 @@ src/
   audio_engine.py    # PyAudio capture, STT pipeline, Hinglish polisher (60+ phonetic rules)
   hotkey_monitor.py  # keyboard hook, HWND capture for accurate injection
   injector.py        # focus restore + clipboard paste / direct keystroke fallback
+  text_output.py     # vocabulary + text replacements (ported from Hex's design)
+  modes.py           # per-app Output Modes pipeline (fillers, dedupe, script, AI)
+  ai_rewrite.py      # local LLM rewrite via LM Studio / Ollama (loopback only)
+  history.py         # rich history entries (raw, final, app, engine, mode)
+  meetings.py        # mic + WASAPI loopback recorder → You/Them transcript
+  meeting_store.py   # meeting files + BM25 search (stdlib only, used by CLI/MCP)
+  annotate.py        # Ctrl+Alt+A screen annotation overlay
+  local_api.py       # token-protected 127.0.0.1 API
+  mcp_server.py      # read-only MCP server (stdio)
+  updates.py         # daily GitHub release check
+cli.py               # bolo-cli entry point
   gui.py             # dashboard / history / settings (customtkinter)
   tray_icon.py       # pystray menu + waveform status overlay
   onboarding.py      # first-run wizard
   utils.py           # rotating log file + stdout/stderr capture
 tests/
   test_hinglish_cleanup.py  # 52 regression cases (English-word safety, ITRANS quirks, etc.)
+  test_text_output.py       # replacement/vocabulary cases mirrored from Hex's test-suite
+  test_shortcut_modes.py    # hold/toggle/double-tap/Esc/chord-guard behaviour
+  test_features.py          # modes, AI rewrite (fake server), history, meetings, MCP, API
 ```
 
 ## Project documents
@@ -101,3 +149,9 @@ tests/
 - [Bild_PRD_v1.0.md](Bild_PRD_v1.0.md) — original product requirements
 - [INSTALL.md](INSTALL.md) — end-user install guide
 - [LICENSE](LICENSE) — MIT
+
+## Credits
+
+Shortcut modes, Paste Last, Vocabulary, Text Replacements and searchable
+History were inspired by [Hex](https://github.com/anomalyco/hex) (MIT), a
+local dictation app for Mac, Windows and Linux.

@@ -47,7 +47,15 @@ a = Analysis(
         'psutil',
         'win32api',
         'win32con',
+        'win32clipboard',
+        'pyaudiowpatch',
+        'PIL.ImageGrab',
+        'PIL.ImageTk',
         'src.onboarding',
+        'src.annotate',
+        'src.local_api',
+        'src.updates',
+        'src.mcp_server',
     ] + collect_submodules('indic_transliteration'),
     hookspath=[],
     hooksconfig={},
@@ -83,5 +91,42 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=['src\\icon.ico'],
+)
+
+
+# ── bolo-cli.exe: small console exe (standard library only) ───────────────
+# transcribe/status/dictation talk to the running Bolo through its local API;
+# `bolo-cli mcp` and `meetings list/show/search` read local files directly.
+cli_a = Analysis(
+    ['cli.py'],
+    pathex=[],
+    binaries=[],
+    datas=[],
+    hiddenimports=['src.mcp_server', 'src.history'],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[
+        'numpy', 'scipy', 'torch', 'faster_whisper', 'ctranslate2', 'customtkinter',
+        'tkinter', 'PIL', 'pyaudio', 'pyaudiowpatch', 'keyboard', 'pystray',
+        'speech_recognition', 'huggingface_hub', 'indic_transliteration', 'av',
+        'matplotlib', 'pandas', 'pytest',
+    ],
+    noarchive=False,
+    optimize=0,
+)
+cli_pyz = PYZ(cli_a.pure, cli_a.zipped_data, cipher=block_cipher)
+cli_exe = EXE(
+    cli_pyz,
+    cli_a.scripts,
+    cli_a.binaries,
+    cli_a.datas,
+    [],
+    name='bolo-cli',
+    debug=False,
+    strip=False,
+    upx=True,
+    console=True,
     icon=['src\\icon.ico'],
 )

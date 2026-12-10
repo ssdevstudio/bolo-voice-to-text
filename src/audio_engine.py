@@ -14,6 +14,7 @@ from indic_transliteration.sanscript import transliterate
 from typing import Any, Optional, Callable
 
 from . import config
+from .text_output import vocabulary_prompt
 
 # ─── Hinglish Data: loaded from external JSON ────────────────────────────
 # Data file is co-located with this module.
@@ -83,7 +84,8 @@ def _detect_device() -> tuple[str, str]:
             try:
                 res = subprocess.run(
                     ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
-                    capture_output=True, text=True, timeout=2
+                    capture_output=True, text=True, timeout=2,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if res.returncode == 0 and res.stdout.strip():
                     parts = res.stdout.strip().split(",")
@@ -138,6 +140,10 @@ class AudioEngine:
         self.sample_width: int = 2
 
         self.current_volume: float = 0
+        self.last_raw_text: str = ""
+        self.last_lang: str = ""
+        self.last_audio_seconds: float = 0.0
+        self._preview_lang: str = ""
         self._stop_event: threading.Event = threading.Event()
         self._record_thread: Optional[threading.Thread] = None
 
@@ -172,6 +178,37 @@ class AudioEngine:
         except Exception as e:
             print(f"[Audio] Engine Init Error: {e}")
 
+    @staticmethod
+    def list_input_devices() -> list[str]:
+        """Names of microphones (MME host API, de-duplicated)."""
+        names: list[str] = []
+        p = pyaudio.PyAudio()
+        try:
+            mme = None
+            for i in range(p.get_host_api_count()):
+                if "MME" in p.get_host_api_info_by_index(i).get("name", ""):
+                    mme = i
+            for i in range(p.get_device_count()):
+                d = p.get_device_info_by_index(i)
+                if d.get("maxInputChannels", 0) > 0 and (mme is None or d.get("hostApi") == mme):
+                    n = d.get("name", "")
+                    if n and n not in names and "Sound Mapper" not in n:
+                        names.append(n)
+        finally:
+            p.terminate()
+        return names
+
+    def _input_device_index(self) -> Optional[int]:
+        want = (config.INPUT_DEVICE or "").strip()
+        if not want or self.p is None:
+            return None
+        for i in range(self.p.get_device_count()):
+            d = self.p.get_device_info_by_index(i)
+            if d.get("maxInputChannels", 0) > 0 and d.get("name") == want:
+                return i
+        print(f"[Audio] Mic '{want}' not found; using Windows default")
+        return None
+
     def _initialize_stream(self) -> None:
         """Initialize audio stream with error handling and auto-recovery."""
         try:
@@ -180,6 +217,7 @@ class AudioEngine:
                 channels=self.channels,
                 rate=self.rate,
                 input=True,
+                input_device_index=self._input_device_index(),
                 frames_per_buffer=self.chunk_size,
                 start=True
             )
@@ -198,6 +236,7 @@ class AudioEngine:
                     channels=self.channels,
                     rate=self.rate,
                     input=True,
+                    input_device_index=self._input_device_index(),
                     frames_per_buffer=self.chunk_size,
                     start=True
                 )
@@ -734,10 +773,30 @@ class AudioEngine:
 
         return self._process_audio(language)
 
+    def cancel_recording(self) -> None:
+        """Stop capturing and throw the audio away (toggle-mode Esc)."""
+        print("[Audio] cancel_recording() called")
+        with self._lock:
+            if not self.is_recording:
+                return
+            self.is_recording = False
+            self._stop_event.set()
+        if self._record_thread:
+            self._record_thread.join(timeout=2.0)
+            self._record_thread = None
+        self.audio_frames = []
+
     # ------------------------------------------------------------------
     #  Processing
     # ------------------------------------------------------------------
     def _process_audio(self, language: str) -> str:
+        """Transcribe only. Output steps (replacements, modes, AI) and the
+        history entry are handled by the caller via src.modes / src.history."""
+        self.last_raw_text = ""
+        self.last_audio_seconds = len(b"".join(self.audio_frames)) / (self.rate * self.sample_width)
+        return self._transcribe_audio(language)
+
+    def _transcribe_audio(self, language: str) -> str:
         print("[Audio] _process_audio() called")
         raw_data = b"".join(self.audio_frames)
         # DON'T clear audio_frames here — preserve them if transcription fails
@@ -962,14 +1021,25 @@ class AudioEngine:
             temperature=0.0,
             vad_filter=True,
         )
+        prompt_parts = []
         if hinglish_prompt:
-            kwargs['initial_prompt'] = (
+            prompt_parts.append(
                 "Acha, toh main abhi Hindi aur English mix karke bol raha hoon, "
                 "please isse Roman script mein likho."
             )
+        # User vocabulary biases Whisper toward the right spellings (Hex idea).
+        glossary = vocabulary_prompt()
+        if glossary:
+            prompt_parts.append(glossary)
+        if prompt_parts:
+            kwargs['initial_prompt'] = " ".join(prompt_parts)
         segments, info = model.transcribe(**kwargs)
 
         text = " ".join([segment.text.strip() for segment in segments]).strip()
+        # Whisper sometimes echoes its prompt on near-silence — drop that.
+        if glossary and text.lower().startswith("glossary"):
+            print("[Audio] Whisper echoed the vocabulary prompt; treating as silence.")
+            return ""
         return self._filter_whisper_hallucinations(text)
 
     def _transcribe_whisper(self, raw_data: bytes, language: str) -> str:
@@ -1089,26 +1159,69 @@ class AudioEngine:
 
 
     def log_history(self, text: str, lang: str) -> None:
-        """Append a transcription entry to history.json atomically.
+        """Remember the engine's raw transcript. The history entry itself is
+        written by the caller once the Output pipeline has run (src.history)."""
+        self.last_raw_text = text
+        self.last_lang = lang
 
-        Uses config.atomic_json_* under per-path RLock — safe for concurrent
-        callers (GUI clear vs audio thread append).
-        """
-        entry = {
-            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "text": text,
-            "lang": lang,
-        }
-        history_path = config._get_history_path()
-        with config._lock_for(history_path):
-            history = config.atomic_json_read(history_path, default=[])
-            if not isinstance(history, list):
-                history = []
-            history.append(entry)
-            if len(history) > config.MAX_HISTORY:
-                history = history[-config.MAX_HISTORY:]
-            if config.atomic_json_write(history_path, history):
-                print(f"[Audio] History updated ({len(history)} entries)")
+    # ------------------------------------------------------------------
+    #  Live preview + file transcription (Hex: streaming text, `hex transcribe`)
+    # ------------------------------------------------------------------
+    def preview_snapshot(self) -> Optional[str]:
+        """Quick, low-effort transcript of the audio so far (Whisper only).
+        Returns None when preview isn't possible right now."""
+        if not self.is_recording or self._whisper_model is None:
+            return None
+        frames = list(self.audio_frames)
+        raw = b"".join(frames[-int(self.rate / self.chunk_size * 20):])  # last ~20 s
+        if len(raw) < self.rate * self.sample_width * 0.8:
+            return None
+        try:
+            audio_np = self._preprocess_audio(raw, self.rate, for_whisper=True)
+            lang = (getattr(self, "_preview_lang", "") or "").split("-")[0] or None
+            if lang == "xx":
+                lang = "hi"
+            segs, _ = self._whisper_model.transcribe(audio_np, language=lang, beam_size=1,
+                                                     best_of=1, temperature=0.0, vad_filter=True,
+                                                     condition_on_previous_text=False)
+            text = " ".join(sg.text.strip() for sg in segs).strip()
+            return self._transliterate_to_roman(text) if any('\u0900' <= c <= '\u097F' for c in text) else text
+        except Exception as e:
+            print(f"[Audio] preview failed: {e}")
+            return None
+
+    def transcribe_file(self, path: str, language: Optional[str] = None,
+                        with_segments: bool = False) -> Any:
+        """Transcribe an audio/video file (WAV, MP3, M4A, MP4, OGG, WebM, FLAC…)
+        with the local Whisper model. Returns text, or (text, segments)."""
+        model = self._get_whisper_model()
+        lang = language.split("-")[0] if language else None
+        if lang == "xx":
+            lang = "hi"
+        kwargs: dict[str, Any] = dict(language=lang, beam_size=2, vad_filter=True,
+                                      condition_on_previous_text=False)
+        glossary = vocabulary_prompt()
+        if glossary:
+            kwargs["initial_prompt"] = glossary
+        segs, _info = model.transcribe(path, **kwargs)
+        segments = []
+        for sg in segs:
+            # Drop Whisper's silence hallucinations ("kara do kara do kara do…").
+            if getattr(sg, "compression_ratio", 0) > 2.4:
+                continue
+            if getattr(sg, "no_speech_prob", 0) > 0.6 and getattr(sg, "avg_logprob", 0) < -0.8:
+                continue
+            t = sg.text.strip()
+            if re.search(r"\b(\w+(?:\s+\w+){0,2})(?:\s+\1){3,}\b", t, re.IGNORECASE):
+                continue
+            if language == "xx-HI":
+                if any('\u0900' <= c <= '\u097F' for c in t):
+                    t = self._transliterate_to_roman(t)
+                t = AudioEngine._clean_hinglish(t)
+            if t:
+                segments.append({"start": round(sg.start, 2), "end": round(sg.end, 2), "text": t})
+        text = " ".join(x["text"] for x in segments).strip()
+        return (text, segments) if with_segments else text
 
     def reload_whisper_model(self) -> None:
         self._whisper_model = None
