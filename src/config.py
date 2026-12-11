@@ -124,6 +124,11 @@ def secure_json_read(path: str, default: Optional[Any] = None) -> Any:
         return default
 
 
+def encryption_on() -> bool:
+    """ENCRYPT_HISTORY is on and this platform has DPAPI (Windows only)."""
+    return bool(globals().get("ENCRYPT_HISTORY", False)) and sys.platform == "win32"
+
+
 def secure_json_write(path: str, data: Any, encrypt: Optional[bool] = None) -> bool:
     """Write JSON, encrypted with DPAPI when ENCRYPT_HISTORY is on (Windows)."""
     import base64

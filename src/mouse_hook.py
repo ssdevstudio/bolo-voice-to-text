@@ -22,7 +22,8 @@ BUTTONS = {"x1": XBUTTON1, "x2": XBUTTON2}
 CHOICES = {"off": "Off", "x1": "Back side button", "x2": "Forward side button"}
 
 LRESULT = ctypes.c_ssize_t
-HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+HOOKPROC = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(   # CFUNCTYPE: importable off Windows
+    LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
 
 class MSLLHOOKSTRUCT(ctypes.Structure):

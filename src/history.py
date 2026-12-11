@@ -153,7 +153,7 @@ def reencrypt() -> int:
     if os.path.exists(path):
         with config._lock_for(path):
             raw = config.atomic_json_read(path, default=None)
-            if raw is not None and config.is_encrypted(raw) != bool(config.ENCRYPT_HISTORY):
+            if raw is not None and config.is_encrypted(raw) != config.encryption_on():
                 data = config.secure_json_read(path, default=None)
                 if data is not None and config.secure_json_write(path, data):
                     n += 1

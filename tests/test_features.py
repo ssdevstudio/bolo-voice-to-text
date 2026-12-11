@@ -184,7 +184,7 @@ def test_meeting_store_and_search():
     assert meeting_store.transcript_text(m, speaker="Them").startswith("[00:06] Them:")
     # plain transcript.md only when encryption is off (else Export writes one on request)
     assert os.path.exists(os.path.join(meeting_store.meeting_path(m["id"]), "transcript.md")) \
-        == (not config.ENCRYPT_HISTORY or sys.platform != "win32")
+        == (not config.encryption_on())
     hits = meeting_store.search("deploy")  # stemmed
     assert hits and hits[0]["speaker"] == "Them", hits
     assert meeting_store.search("pipline"), "typo-tolerant"

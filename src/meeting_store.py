@@ -53,7 +53,7 @@ def save(meeting: dict[str, Any]) -> None:
     config.secure_json_write(os.path.join(d, "meeting.json"), meeting)
     md = os.path.join(d, "transcript.md")
     try:
-        if config.ENCRYPT_HISTORY:
+        if config.encryption_on():
             if os.path.exists(md):
                 os.remove(md)            # Bolo's own plain copy; the encrypted meeting.json has it all
         else:
@@ -77,8 +77,8 @@ def reencrypt_all() -> int:
         raw = config.atomic_json_read(p, default=None) if os.path.exists(p) else None
         if raw is None:
             continue
-        md_left = config.ENCRYPT_HISTORY and os.path.exists(os.path.join(meetings_dir(), name, "transcript.md"))
-        if config.is_encrypted(raw) != bool(config.ENCRYPT_HISTORY) or md_left:
+        md_left = config.encryption_on() and os.path.exists(os.path.join(meetings_dir(), name, "transcript.md"))
+        if config.is_encrypted(raw) != config.encryption_on() or md_left:
             m = load(name)
             if m:
                 save(m)
