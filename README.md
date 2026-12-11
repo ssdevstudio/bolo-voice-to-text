@@ -17,6 +17,9 @@ portable zip) from the
 and follow the 5-minute quick-install guide. No admin rights, Python or
 developer tools needed.
 
+Publishing to winget and the Microsoft Store (both free) is described in
+[packaging/README.md](packaging/README.md).
+
 ---
 
 ## For developers — run from source
@@ -82,28 +85,41 @@ need to convert a new STT model.
 | Hotkey            | Configurable (default Right Alt); 100–1000 ms long-press. **Hold** or **Toggle** mode (tap to start/stop, Esc cancels); Alt+Tab-style chords never trigger recording |
 | Double-tap lock   | Hold mode: tap twice quickly → hands-free recording; tap again to finish, Esc cancels (Esc is swallowed) |
 | Paste Last        | `Ctrl+Alt+V` pastes your last dictation again (survives restarts) |
-| Output Modes      | Per-app / per-website steps (`modes.ini`): filler removal, de-dupe, your own script, local AI rewrite |
-| Local AI rewrite  | LM Studio or Ollama on 127.0.0.1 — cloud models are never used; on timeout the raw text is pasted |
+| Output Modes      | Per-app / per-website steps (`modes.ini`): filler removal, de-dupe, your own script, local AI rewrite, and per-app `vocabulary =` terms (glossary, casing, AI) |
+| Local AI rewrite  | LM Studio or Ollama on 127.0.0.1 — cloud models are never used; on timeout the raw text is pasted. Bolo starts the server in the background only when a rewrite is needed and stops it after 10 idle minutes (only one it started itself). **Get faster model** downloads `qwen3.5:4b` (3.3 GB), which fits in a 6 GB GPU next to the speech model |
 | Live preview      | Words appear while you speak (Whisper engine, optional)          |
 | Microphone picker | Choose which mic Bolo listens to                                  |
-| Meetings          | Records your mic (You) + PC audio via WASAPI loopback (Them) → local You/Them transcript, AI title/summary/chapters |
+| Meetings          | Records your mic (You) + PC audio via WASAPI loopback (Them) → local You/Them transcript, AI title/summary/chapters; view in the app and export as Markdown, text, SRT subtitles or JSON |
 | Annotate          | `Ctrl+Alt+A`: freeze the screen, draw while you talk → PNG + note, image copied |
 | CLI / API / MCP   | `bolo-cli` (transcribe, dictation, history, meetings), token-protected local API, read-only MCP server for meetings |
-| Updates           | Daily check of GitHub releases (optional)                          |
+| Updates           | Daily check of GitHub releases (optional); one click downloads the installer, checks its size and SHA-256 against GitHub's, installs silently and restarts Bolo |
 | Vocabulary        | Names/terms list — fed to Whisper as a prompt, and their spelling/casing is fixed in every engine's output |
 | Text replacements | `phrase => output` rules (case-insensitive, whole words, longest match wins; empty output deletes fillers like "um") |
+| Learns your fixes | History → **Fix**: correct a dictation and Bolo remembers the misheard words ("list sirf" → "lip sync") as replacements and adds names/terms to the vocabulary |
+| Password fields   | Bolo doesn't record or paste while a password box has focus (Win32 `ES_PASSWORD` + UI Automation `IsPassword`) |
 | Languages         | Hinglish, English (India), Hindi, Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam, Odia, Punjabi |
 | Engines           | Google Speech (cloud) and Whisper / Hinglish models (local)       |
 | Hinglish models   | Oriserve *Hindi2Hinglish* Whisper fine-tunes (Apache-2.0): **Prime** (default on 6 GB+ GPUs, max accuracy, 1.5 GB), **Apex** (smaller GPUs, 814 MB), **Swift** (CPU, 76 MB). Write Roman Hinglish directly; downloaded on first use, pinned to a commit and SHA-256 checked |
 | Injection         | Clipboard paste (multi-line / unicode) or direct keystroke type  |
-| Spoken commands   | "comma", "full stop", "new line", "question mark" etc.           |
+| Spoken punctuation | "comma", "full stop", "question mark", "exclamation mark", "new line" / "nayi line", "new paragraph" / "naya paragraph" (Hindi: पूर्ण विराम → ।) |
+| Scratch that      | Say only "scratch that" or "ye hata do" to take back your last dictation (same window, within 10 minutes) |
+| Long dictations   | Recordings over 20 s are decoded as one GPU batch: faster, and more accurate on long Hinglish dictation |
+| Frees the GPU     | After 20 idle minutes the speech model leaves the graphics card (~2 GB) and loads again (~2 s) when you next speak |
+| Bluetooth mic hint | A one-time hint when the mic is a Bluetooth headset in call quality (8–16 kHz) |
+| Mouse button      | Optionally dictate with the Back or Forward mouse side button (hold / toggle / double-tap, like the key) |
+| Copy diagnostics  | Settings → About: versions, hardware, setup and recent errors for a bug report — no dictation text |
+| Meeting detection | When Zoom, Teams, Meet (browser), WhatsApp, Slack, Webex… holds the mic for a few seconds, a small corner card offers to record (Record / Not now / Never for this app) — or records automatically and stops when the call ends. Off / Ask me / Record automatically in Settings → Advanced |
+| Back up & restore | Settings → Advanced: one `.bolo.json` file with your settings, vocabulary, text replacements and Output Modes (no history or meetings); restoring saves a copy of the current setup first and skips invalid values |
+| Themes            | Dark, Light or follow Windows (System) — Settings → General → Appearance |
+| Hindi interface   | Bolo's own windows, menus, tray and status pill in Hindi (हिन्दी) — Settings → General → Interface Language; independent of the dictation language |
 | GUI               | customtkinter app: dashboard with usage stats (words today / this week, minutes saved, day streak) and recent dictations; tabbed Settings (General · Speech · Words & AI · Audio · Advanced · About) |
 | Status pill       | Small always-on-top pill at the bottom of the screen: listening / hands-free / transcribing / AI rewriting / inserted, with live waveform and timer. Never steals focus (toggle in Settings → General) |
 | Onboarding        | First-run 5-page wizard (welcome / mic test / language / on-device vs online engine / practice) |
 | Installer         | Inno Setup per-user installer + portable zip; friendly crash dialog that points to the logs |
-| History           | Searchable; kept 1 / 7 / 30 / 90 days (you choose)                |
+| History           | Searchable; kept 1 / 7 / 30 / 90 days (you choose); history and meeting transcripts are encrypted with your Windows account (DPAPI) |
 | Persistence       | Atomic JSON IO with per-path locks; settings, history, `vocabulary.json`, `replacements.json` in `%APPDATA%\Bolo\` |
-| Auto-startup      | Optional Windows Run-on-Startup registry entry                    |
+| Auto-startup      | Optional Windows Run-on-Startup registry entry (Store build: Windows' Startup apps setting) |
+| Store / winget    | MSIX package for the Microsoft Store (updates and startup handled by Windows) and winget manifests — see [packaging/README.md](packaging/README.md) |
 
 ---
 
@@ -152,6 +168,7 @@ bolo-cli dictation toggle        # start | stop | toggle | cancel
 bolo-cli paste-last
 bolo-cli history invoice
 bolo-cli meetings list | show <id> | search budget | start | stop
+bolo-cli meetings export <id> notes.srt        # or .md / .txt / .json; no file = stdout
 bolo-cli mcp                     # MCP server over stdio
 ```
 
@@ -175,14 +192,24 @@ src/
   hinglish_models.py # Apex / Swift / Prime Hinglish models: pinned download + casual spelling
   modes.py           # per-app Output Modes pipeline (fillers, dedupe, script, AI)
   ai_rewrite.py      # local LLM rewrite via LM Studio / Ollama (loopback only)
+  ai_server.py       # starts Ollama / LM Studio on demand, stops it when idle
+  focus_guard.py     # is the focused control a password box?
+  mic_info.py        # mic bus + sample rate (Bluetooth / call-quality detection)
+  mouse_hook.py      # mouse side button as a dictation key (WH_MOUSE_LL)
+  diagnostics.py     # privacy-safe report for bug reports
+  meeting_detect.py  # which call app holds the mic (Windows consent store) → offer to record
+  meeting_prompt.py  # the no-focus "Meeting detected" corner card
+  backup.py          # settings / vocabulary / replacements / Output Modes backup file
+  i18n.py            # Hindi interface strings (i18n_hi.json) + customtkinter hooks
   history.py         # rich history entries (raw, final, app, engine, mode)
   meetings.py        # mic + WASAPI loopback recorder → You/Them transcript
   meeting_store.py   # meeting files + BM25 search (stdlib only, used by CLI/MCP)
   annotate.py        # Ctrl+Alt+A screen annotation overlay
   local_api.py       # token-protected 127.0.0.1 API
   mcp_server.py      # read-only MCP server (stdio)
-  updates.py         # daily GitHub release check
+  updates.py         # daily GitHub release check + verified one-click update
 cli.py               # bolo-cli entry point
+packaging/           # winget manifest generator, MSIX manifest + build script
   gui.py             # dashboard / history / settings (customtkinter)
   tray_icon.py       # pystray menu + waveform status overlay
   onboarding.py      # first-run wizard
