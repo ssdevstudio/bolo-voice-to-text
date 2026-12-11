@@ -1,8 +1,11 @@
 """Read/search recorded meetings. Standard library only, so the small
 ``bolo-cli`` (and its MCP server) can use it without Whisper or audio libs.
 
-Layout: ``<user data>/meetings/<id>/meeting.json`` (+ you.wav, them.wav,
-transcript.md). ``meeting.json``::
+Layout: ``<user data>/meetings/<id>/meeting.json`` (+ you.wav, them.wav, and
+transcript.md when ENCRYPT_HISTORY is off). With ENCRYPT_HISTORY on,
+meeting.json is encrypted with Windows DPAPI (config.secure_json_*) and no
+plain transcript is left on disk — ``export()`` writes one where you choose.
+``meeting.json``::
 
     {"id": "...", "started": "YYYY-MM-DD HH:MM:SS", "duration": 123.4,
      "status": "recording|transcribing|done|failed",
@@ -35,22 +38,110 @@ def meeting_path(mid: str) -> str:
 
 def load(mid: str) -> dict[str, Any] | None:
     try:
-        with open(os.path.join(meeting_path(mid), "meeting.json"), encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
+        p = os.path.join(meeting_path(mid), "meeting.json")
+    except ValueError:
         return None
+    if not os.path.exists(p):
+        return None
+    data = config.secure_json_read(p, default=None)
+    return data if isinstance(data, dict) else None
 
 
 def save(meeting: dict[str, Any]) -> None:
     d = meeting_path(meeting["id"])
     os.makedirs(d, exist_ok=True)
-    config.atomic_json_write(os.path.join(d, "meeting.json"), meeting)
+    config.secure_json_write(os.path.join(d, "meeting.json"), meeting)
+    md = os.path.join(d, "transcript.md")
     try:
-        with open(os.path.join(d, "transcript.md"), "w", encoding="utf-8") as f:
-            f.write(to_markdown(meeting))
+        if config.ENCRYPT_HISTORY:
+            if os.path.exists(md):
+                os.remove(md)            # Bolo's own plain copy; the encrypted meeting.json has it all
+        else:
+            with open(md, "w", encoding="utf-8") as f:
+                f.write(to_markdown(meeting))
     except OSError:
         pass
+
+
+def reencrypt_all() -> int:
+    """Rewrite meetings whose format doesn't match ENCRYPT_HISTORY."""
+    n = 0
+    try:
+        names = os.listdir(meetings_dir())
+    except OSError:
+        return 0
+    for name in names:
+        if not re.fullmatch(r"[0-9A-Za-z_-]+", name):
+            continue
+        p = os.path.join(meetings_dir(), name, "meeting.json")
+        raw = config.atomic_json_read(p, default=None) if os.path.exists(p) else None
+        if raw is None:
+            continue
+        md_left = config.ENCRYPT_HISTORY and os.path.exists(os.path.join(meetings_dir(), name, "transcript.md"))
+        if config.is_encrypted(raw) != bool(config.ENCRYPT_HISTORY) or md_left:
+            m = load(name)
+            if m:
+                save(m)
+                n += 1
+    return n
+
+
+# ── Export ────────────────────────────────────────────────────────────────
+EXPORT_FORMATS = {"md": "Markdown", "txt": "Plain text", "srt": "Subtitles (SRT)", "json": "JSON"}
+
+
+def _srt_time(sec: float) -> str:
+    ms = int(round(float(sec or 0) * 1000))
+    return f"{ms // 3600000:02d}:{ms % 3600000 // 60000:02d}:{ms % 60000 // 1000:02d},{ms % 1000:03d}"
+
+
+def to_srt(m: dict[str, Any]) -> str:
+    blocks = []
+    for i, s in enumerate(sorted(m.get("segments", []), key=lambda s: s.get("start", 0)), 1):
+        start = float(s.get("start", 0) or 0)
+        end = max(float(s.get("end", 0) or 0), start + 0.5)
+        blocks.append(f"{i}\n{_srt_time(start)} --> {_srt_time(end)}\n"
+                      f"{s.get('speaker', '?')}: {str(s.get('text', '')).strip()}\n")
+    return "\n".join(blocks)
+
+
+def to_text(m: dict[str, Any]) -> str:
+    notes = m.get("notes") or {}
+    head = [title_of(m), f"Started: {m.get('started', '')}   Duration: {_ts(m.get('duration', 0))}", ""]
+    if notes.get("summary"):
+        head += ["Summary:", notes["summary"], ""]
+    return "\n".join(head + [transcript_text(m)]) + "\n"
+
+
+def export_text(m: dict[str, Any], fmt: str) -> str:
+    fmt = fmt.lower().lstrip(".")
+    if fmt == "md":
+        return to_markdown(m)
+    if fmt == "txt":
+        return to_text(m)
+    if fmt == "srt":
+        return to_srt(m)
+    if fmt == "json":
+        return json.dumps(m, ensure_ascii=False, indent=2) + "\n"
+    raise ValueError(f"unknown export format {fmt!r} (use {', '.join(EXPORT_FORMATS)})")
+
+
+def export(mid: str, path: str, fmt: str | None = None) -> str:
+    """Write meeting ``mid`` to ``path``; format from ``fmt`` or the file extension."""
+    m = load(mid)
+    if not m:
+        raise ValueError(f"no meeting {mid!r}")
+    fmt = (fmt or os.path.splitext(path)[1] or "md").lower().lstrip(".")
+    text = export_text(m, fmt)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    return path
+
+
+def safe_filename(m: dict[str, Any]) -> str:
+    name = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", title_of(m)).strip(" .")[:80]
+    name = " ".join(name.split())
+    return name or f"Meeting {m.get('id', '')}"
 
 
 def list_meetings() -> list[dict[str, Any]]:

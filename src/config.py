@@ -37,6 +37,107 @@ def atomic_json_read(path: str, default: Optional[Any] = None) -> Any:
             return default
 
 
+# ── Encryption at rest (Windows DPAPI) ────────────────────────────────────
+# History and meeting transcripts are encrypted with the Windows user's own
+# key: only this Windows account on this PC can read them, no password needed.
+SECURE_FORMAT = "bolo-dpapi-1"
+_DPAPI_ENTROPY = b"Bolo local data v1"
+_MISSING = object()
+
+
+def _dpapi(data: bytes, protect: bool) -> Optional[bytes]:
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    # The byte buffers must outlive the API call, so they are kept in locals
+    # here (a BLOB only holds a raw pointer, which doesn't keep them alive).
+    src_buf = ctypes.create_string_buffer(data, len(data))
+    ent_buf = ctypes.create_string_buffer(_DPAPI_ENTROPY, len(_DPAPI_ENTROPY))
+
+    crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
+    fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    fn.argtypes = [ctypes.POINTER(BLOB), ctypes.c_void_p, ctypes.POINTER(BLOB), ctypes.c_void_p,
+                   ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(BLOB)]
+    fn.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    src = BLOB(len(data), ctypes.cast(src_buf, ctypes.POINTER(ctypes.c_char)))
+    ent = BLOB(len(_DPAPI_ENTROPY), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_char)))
+    out = BLOB()
+    CRYPTPROTECT_UI_FORBIDDEN = 0x1
+    if not fn(ctypes.byref(src), None, ctypes.byref(ent), None, None,
+              CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out)):
+        return None
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
+
+
+def dpapi_protect(data: bytes) -> Optional[bytes]:
+    return _dpapi(data, True)
+
+
+def dpapi_unprotect(data: bytes) -> Optional[bytes]:
+    return _dpapi(data, False)
+
+
+def is_encrypted(raw: Any) -> bool:
+    return isinstance(raw, dict) and raw.get("format") == SECURE_FORMAT
+
+
+def secure_json_read(path: str, default: Optional[Any] = None) -> Any:
+    """Read a JSON file written by secure_json_write (encrypted or plain).
+    If this Windows account can't decrypt it (copied from another PC/user),
+    ``default`` is returned and a copy is kept as ``<name>.unreadable-<hash>``
+    first, so a later write can never lose the only copy. The file itself is
+    left in place: another process failing to read it changes nothing."""
+    import base64
+    with _lock_for(path):
+        raw = atomic_json_read(path, default=_MISSING)
+        if raw is _MISSING:
+            return default
+        if not is_encrypted(raw):
+            return raw
+        try:
+            plain = dpapi_unprotect(base64.b64decode(raw.get("data", "")))
+            if plain is not None:
+                return json.loads(plain.decode("utf-8"))
+        except Exception as e:
+            print(f"[IO] Decrypt failed for {path}: {e}", file=sys.stderr)
+        import hashlib
+        import shutil
+        try:
+            with open(path, "rb") as f:
+                tag = hashlib.sha256(f.read()).hexdigest()[:10]
+            backup = f"{path}.unreadable-{tag}"
+            if not os.path.exists(backup):
+                shutil.copy2(path, backup)
+                print(f"[IO] {os.path.basename(path)} can't be decrypted by this Windows account; "
+                      f"a copy is kept as {os.path.basename(backup)}", file=sys.stderr)
+        except OSError:
+            pass
+        return default
+
+
+def secure_json_write(path: str, data: Any, encrypt: Optional[bool] = None) -> bool:
+    """Write JSON, encrypted with DPAPI when ENCRYPT_HISTORY is on (Windows)."""
+    import base64
+    if encrypt is None:
+        encrypt = bool(globals().get("ENCRYPT_HISTORY", False))
+    if encrypt and sys.platform == "win32":
+        blob = dpapi_protect(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+        if blob is not None:
+            return atomic_json_write(path, {"format": SECURE_FORMAT,
+                                            "data": base64.b64encode(blob).decode("ascii")})
+        print(f"[IO] Encryption unavailable; writing {os.path.basename(path)} unencrypted")
+    return atomic_json_write(path, data)
+
+
 def atomic_json_write(path: str, data: Any) -> bool:
     """Write JSON atomically (tmp file + rename) under per-path lock.
 
@@ -92,11 +193,20 @@ _DEFAULTS = {
     "VAD_THRESHOLD": 0.010,  # Voice activity detection threshold (0.008-0.020) - slightly lower for better speech detection
     "AUTO_PUNCTUATION": True,  # Append "." to transcriptions that don't end with punctuation
     "CAPITALIZE_FIRST": True,  # Capitalize first letter of each transcription
-    "SPOKEN_COMMANDS": True,   # Convert "full stop"/"comma"/"new line" etc. to their symbols
+    "GPU_IDLE_UNLOAD_MIN": 20,     # Free the speech model's GPU memory after this many idle minutes (0 = never)
+    "ENCRYPT_HISTORY": True,   # History + meeting transcripts encrypted with Windows DPAPI
+    "VOICE_UNDO": True,        # Saying only "scratch that" / "ye hata do" removes the last dictation
+    "SPOKEN_COMMANDS": True,   # "comma", "full stop", "new line", "naya paragraph" etc. → symbols
     "ONBOARDING_COMPLETED": False,  # Hide the first-run wizard once user finishes it
     # --- Ideas borrowed from Hex (anomalyco/hex) ---
+    "MEETING_DETECT": 'ask',        # 'off' / 'ask' (offer to record when a call starts) / 'auto'
+    "MEETING_IGNORED_APPS": [],     # call apps you said "never" for (keys from meeting_detect.CALL_APPS)
+    "UI_THEME": 'dark',             # 'dark' / 'light' / 'system' (applies on restart)
+    "UI_LANGUAGE": 'en',            # 'en' / 'hi' (applies on restart)
+    "MOUSE_BUTTON": 'off',          # 'x1' (Back) / 'x2' (Forward) mouse side button also dictates
     "SHORTCUT_MODE": 'hold',        # 'hold' = hold to talk; 'toggle' = tap to start, tap to stop (Esc cancels)
     "PASTE_LAST_ENABLED": True,     # Ctrl+Alt+V pastes the last dictation again
+    "BLOCK_PASSWORD_FIELDS": True,  # Never record for / paste into a password box
     "HISTORY_RETENTION_DAYS": 7,    # History entries older than this are purged at startup
     "DOUBLE_TAP_LOCK": True,        # Hold mode: tap twice quickly to lock recording, tap again to finish
     "INPUT_DEVICE": '',             # Microphone name ('' = Windows default)
@@ -105,6 +215,8 @@ _DEFAULTS = {
     "AI_ENDPOINT": '',              # '' = auto-detect LM Studio (:1234) then Ollama (:11434)
     "AI_MODEL": '',                 # '' = first local model the endpoint offers
     "AI_TIMEOUT": 15.0,             # Seconds; on timeout the un-rewritten text is pasted
+    "AI_AUTO_START": True,          # Start Ollama / LM Studio in the background only when needed
+    "AI_IDLE_STOP_MIN": 10,         # ...and stop the server Bolo started after this many idle minutes
                                     # (raised to 30 s automatically when the model spills onto the CPU)
     "ANNOTATE_ENABLED": True,       # Ctrl+Alt+A: draw on a screenshot while you talk
     "API_ENABLED": True,            # Token-protected local API on 127.0.0.1 (used by bolo-cli)
@@ -120,6 +232,10 @@ _DEFAULTS = {
 _SETTING_CHOICES = {
     "HINGLISH_MODEL": {"auto", "apex", "swift", "prime", "zero-stt"},
     "SHORTCUT_MODE": {"hold", "toggle"},
+    "MOUSE_BUTTON": {"off", "x1", "x2"},
+    "MEETING_DETECT": {"off", "ask", "auto"},
+    "UI_THEME": {"dark", "light", "system"},
+    "UI_LANGUAGE": {"en", "hi"},
 }
 
 PASTE_LAST_HOTKEY = "ctrl+alt+v"
@@ -159,6 +275,8 @@ _SETTING_RANGES = {
     "STATUS_BAR_TIMEOUT": (0.5, 10.0),
     "HISTORY_RETENTION_DAYS": (1, 365),
     "AI_TIMEOUT": (1.0, 120.0),
+    "AI_IDLE_STOP_MIN": (1, 240),
+    "GPU_IDLE_UNLOAD_MIN": (0, 240),
     "API_PORT": (1024, 65535),
 }
 
@@ -190,10 +308,19 @@ _SETTING_TYPES = {
     "VAD_THRESHOLD": (int, float),
     "AUTO_PUNCTUATION": bool,
     "CAPITALIZE_FIRST": bool,
+    "GPU_IDLE_UNLOAD_MIN": int,
+    "ENCRYPT_HISTORY": bool,
+    "VOICE_UNDO": bool,
     "SPOKEN_COMMANDS": bool,
     "ONBOARDING_COMPLETED": bool,
     "SHORTCUT_MODE": str,
+    "MOUSE_BUTTON": str,
+    "MEETING_DETECT": str,
+    "MEETING_IGNORED_APPS": list,
+    "UI_THEME": str,
+    "UI_LANGUAGE": str,
     "PASTE_LAST_ENABLED": bool,
+    "BLOCK_PASSWORD_FIELDS": bool,
     "HISTORY_RETENTION_DAYS": int,
     "DOUBLE_TAP_LOCK": bool,
     "INPUT_DEVICE": str,
@@ -202,6 +329,8 @@ _SETTING_TYPES = {
     "AI_ENDPOINT": str,
     "AI_MODEL": str,
     "AI_TIMEOUT": (int, float),
+    "AI_AUTO_START": bool,
+    "AI_IDLE_STOP_MIN": int,
     "ANNOTATE_ENABLED": bool,
     "API_ENABLED": bool,
     "API_PORT": int,
@@ -239,9 +368,18 @@ VAD_THRESHOLD = _DEFAULTS["VAD_THRESHOLD"]
 AUTO_PUNCTUATION = _DEFAULTS["AUTO_PUNCTUATION"]
 CAPITALIZE_FIRST = _DEFAULTS["CAPITALIZE_FIRST"]
 SPOKEN_COMMANDS = _DEFAULTS["SPOKEN_COMMANDS"]
+VOICE_UNDO = _DEFAULTS["VOICE_UNDO"]
+ENCRYPT_HISTORY = _DEFAULTS["ENCRYPT_HISTORY"]
+GPU_IDLE_UNLOAD_MIN = _DEFAULTS["GPU_IDLE_UNLOAD_MIN"]
 ONBOARDING_COMPLETED = _DEFAULTS["ONBOARDING_COMPLETED"]
 SHORTCUT_MODE = _DEFAULTS["SHORTCUT_MODE"]
+MOUSE_BUTTON = _DEFAULTS["MOUSE_BUTTON"]
+MEETING_DETECT = _DEFAULTS["MEETING_DETECT"]
+MEETING_IGNORED_APPS = list(_DEFAULTS["MEETING_IGNORED_APPS"])
+UI_THEME = _DEFAULTS["UI_THEME"]
+UI_LANGUAGE = _DEFAULTS["UI_LANGUAGE"]
 PASTE_LAST_ENABLED = _DEFAULTS["PASTE_LAST_ENABLED"]
+BLOCK_PASSWORD_FIELDS = _DEFAULTS["BLOCK_PASSWORD_FIELDS"]
 HISTORY_RETENTION_DAYS = _DEFAULTS["HISTORY_RETENTION_DAYS"]
 DOUBLE_TAP_LOCK = _DEFAULTS["DOUBLE_TAP_LOCK"]
 INPUT_DEVICE = _DEFAULTS["INPUT_DEVICE"]
@@ -250,6 +388,8 @@ AI_ENABLED = _DEFAULTS["AI_ENABLED"]
 AI_ENDPOINT = _DEFAULTS["AI_ENDPOINT"]
 AI_MODEL = _DEFAULTS["AI_MODEL"]
 AI_TIMEOUT = _DEFAULTS["AI_TIMEOUT"]
+AI_AUTO_START = _DEFAULTS["AI_AUTO_START"]
+AI_IDLE_STOP_MIN = _DEFAULTS["AI_IDLE_STOP_MIN"]
 ANNOTATE_ENABLED = _DEFAULTS["ANNOTATE_ENABLED"]
 API_ENABLED = _DEFAULTS["API_ENABLED"]
 API_PORT = _DEFAULTS["API_PORT"]
@@ -268,6 +408,26 @@ _ALLOWED_SETTINGS = set(_DEFAULTS.keys())
 def _is_frozen() -> bool:
     """Detect PyInstaller / cx_Freeze frozen executable."""
     return getattr(sys, 'frozen', False)
+
+
+def _is_packaged() -> bool:
+    """True when running from an MSIX package (Microsoft Store install).
+
+    Packaged builds are updated by the Store and start with Windows through the
+    manifest's StartupTask, so the GitHub updater and the Run key are skipped.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        n = ctypes.c_uint32(0)
+        # ERROR_INSUFFICIENT_BUFFER (122) = has a package; APPMODEL_ERROR_NO_PACKAGE (15700) = not
+        return ctypes.windll.kernel32.GetCurrentPackageFullName(ctypes.byref(n), None) == 122
+    except Exception:
+        return False
+
+
+IS_PACKAGED = _is_packaged()
 
 
 def _get_user_data_dir() -> str:
@@ -473,6 +633,58 @@ TEXT_MUTED = "#6b6b70"
 TEXT_PRIMARY = "#f4f4f6"
 BORDER_COLOR = "#2a2a2e"
 GLOW_COLOR = "#FF3131"
+
+# ── Themes (Settings → General → Theme; applies on restart) ───────────────
+# The dark values above are the original Bolo look. Tints are the soft
+# backgrounds behind badges/buttons; ORB_RINGS the mic orb's pulse rings.
+_PALETTES = {
+    "dark": dict(
+        ACCENT_COLOR="#FF3131", ACCENT_HOVER="#CC2626", SUCCESS_COLOR="#10b981", ERROR_COLOR="#ef4444",
+        RECORDING_COLOR="#FF3131", SIDEBAR_BG="#161617", CONTENT_BG="#0c0c0d", CARD_BG="#1a1a1d",
+        SURFACE_BG="#121214", TEXT_MUTED="#6b6b70", TEXT_PRIMARY="#f4f4f6", BORDER_COLOR="#2a2a2e",
+        WARN_COLOR="#f59e0b", DANGER_TEXT="#e05555", DANGER_BORDER="#3a1515", DANGER_HOVER="#1f0a0a",
+        TINT_RED="#2a0610", TINT_RED_SOFT="#201012", TINT_AMBER="#1a1200", TINT_GREEN="#10281e",
+        RECORD_ACTIVE="#7a1010", DISABLED_BG="#666666", SWITCH_KNOB="#ffffff", SWITCH_KNOB_HOVER="#dddddd",
+        ORB_RINGS=("#240a0e", "#3d1018", "#6a1622"), PULSE_GLOW="#2a080c", APPEARANCE="dark"),
+    "light": dict(
+        ACCENT_COLOR="#E11D2A", ACCENT_HOVER="#B9141F", SUCCESS_COLOR="#047857", ERROR_COLOR="#C81E1E",
+        RECORDING_COLOR="#E11D2A", SIDEBAR_BG="#F1F1F4", CONTENT_BG="#F8F8FA", CARD_BG="#FFFFFF",
+        SURFACE_BG="#ECECF0", TEXT_MUTED="#5E5E68", TEXT_PRIMARY="#17171A", BORDER_COLOR="#DADAE0",
+        WARN_COLOR="#B45309", DANGER_TEXT="#C81E1E", DANGER_BORDER="#F3C4C4", DANGER_HOVER="#FDECEC",
+        TINT_RED="#FDE7E8", TINT_RED_SOFT="#FDEFF0", TINT_AMBER="#FEF3C7", TINT_GREEN="#D1FAE5",
+        RECORD_ACTIVE="#9B1C1C", DISABLED_BG="#A1A1AA", SWITCH_KNOB="#ffffff", SWITCH_KNOB_HOVER="#f0f0f0",
+        ORB_RINGS=("#FDE2E4", "#FBC4C9", "#F59AA2"), PULSE_GLOW="#FBD5D8", APPEARANCE="light"),
+}
+
+
+def system_prefers_light() -> bool:
+    """Windows "app mode" (Settings → Personalisation → Colours)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+            return bool(winreg.QueryValueEx(k, "AppsUseLightTheme")[0])
+    except OSError:
+        return False
+
+
+def theme_name(choice: Optional[str] = None) -> str:
+    choice = choice or globals().get("UI_THEME", "dark")
+    if choice == "system":
+        return "light" if system_prefers_light() else "dark"
+    return "light" if choice == "light" else "dark"
+
+
+def apply_theme(choice: Optional[str] = None) -> str:
+    """Set the colour constants for the chosen theme (before the window is built)."""
+    name = theme_name(choice)
+    globals().update(_PALETTES[name])
+    return name
+
+
+ACTIVE_THEME = apply_theme()
 
 # Fonts
 FONT_FAMILY = "Segoe UI Variable Display, Segoe UI, Inter, Helvetica"

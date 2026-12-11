@@ -80,6 +80,12 @@ VAD_PARAMS = dict(threshold=0.3, min_speech_duration_ms=150,
 # Re-decode a segment with a little randomness only when the greedy pass looks bad
 # (repetition loop / very low confidence) — costs nothing on good audio.
 TEMPERATURE_FALLBACK = [0.0, 0.2, 0.4]
+# Long dictations: decode the VAD-split pieces as one GPU batch. On 21-42 s
+# Hinglish clips this was both faster (avg 3.45 → 2.99 s) and more accurate
+# (5.7% → 3.6% WER) than one sequential pass; short clips keep the
+# sequential decoder with temperature fallback (tuned for quiet/whispered speech).
+BATCHED_MIN_SECONDS = 20.0
+BATCH_SIZE = 8
 _LOOP_RE = re.compile(r"\b(\w+(?:\s+\w+){0,2})(?:\s+\1){3,}\b", re.IGNORECASE)
 
 
@@ -224,6 +230,10 @@ class AudioEngine:
         self._zero_stt_model: Optional[Any] = None
         self._hinglish_model: Optional[Any] = None
         self._hinglish_key: str = ""
+        # Speech models leave the GPU after GPU_IDLE_UNLOAD_MIN idle minutes.
+        self._model_lock = threading.RLock()
+        self._models_used_at: float = time.time()
+        self._unloaded: list[str] = []
         self.last_engine: str = ""
         self._device: str = ""
         self._compute_type: str = ""
@@ -349,7 +359,16 @@ class AudioEngine:
             self.current_mic = str(info.get("name", ""))
         except Exception:
             self.current_mic = ""
-        print(f"[Audio] Listening on: {self.current_mic or 'unknown mic'}")
+        # Bluetooth headset mics drop to call quality (8-16 kHz) — worth a hint.
+        try:
+            from . import mic_info
+            dev = mic_info.capture_device("" if not config.INPUT_DEVICE else self.current_mic)
+            self.mic_call_quality = mic_info.call_quality(dev)
+            extra = f" [{dev.get('bus', '?')}, {dev.get('rate', '?')} Hz]" if dev else ""
+        except Exception:
+            self.mic_call_quality, extra = False, ""
+        print(f"[Audio] Listening on: {self.current_mic or 'unknown mic'}{extra}"
+              + (" — Bluetooth/call-quality mic" if self.mic_call_quality else ""))
 
     def mic_changed(self) -> bool:
         """True when Windows' microphones changed since the stream was opened."""
@@ -381,6 +400,12 @@ class AudioEngine:
         while not self._stop_engine_event.is_set():
             # Headset plugged in / removed? Check every 2 s (a few µs), and reopen
             # from another thread (reconnect_mic joins this one).
+            if not self.is_recording and time.time() - getattr(self, "_idle_checked", 0.0) > 30.0:
+                self._idle_checked = time.time()
+                try:
+                    self.unload_idle_models()
+                except Exception as e:
+                    print(f"[Audio] idle unload failed: {e}")
             if not self.is_recording and time.time() - getattr(self, "_mic_checked", 0.0) > 2.0:
                 self._mic_checked = time.time()
                 if self.mic_changed() and not getattr(self, "_reconnecting", False):
@@ -416,6 +441,11 @@ class AudioEngine:
     #  Whisper Helpers
     # ------------------------------------------------------------------
     def _get_whisper_model(self) -> Any:
+        self._models_used_at = time.time()
+        with self._model_lock:
+            return self._load_whisper_model()
+
+    def _load_whisper_model(self) -> Any:
         if self._whisper_model is None:
             model_size = config.WHISPER_MODEL
             print(f"[Audio] Loading Whisper model '{model_size}'...")
@@ -508,8 +538,15 @@ class AudioEngine:
         """Lazy-load the zero-stt model. Each call may retry — no permanent
         failure cache (network/disk issues can heal between attempts).
         """
+        self._models_used_at = time.time()
         if self._zero_stt_model is not None:
             return self._zero_stt_model
+        with self._model_lock:
+            if self._zero_stt_model is not None:
+                return self._zero_stt_model
+            return self._load_zero_stt_model()
+
+    def _load_zero_stt_model(self) -> Any:
         model_path = self._ensure_zero_stt_model()
         print("[Audio] Loading zero-stt-hinglish model...")
         try:
@@ -812,6 +849,9 @@ class AudioEngine:
             print("[Audio] Setting up recording state...")
             self._stop_event.clear()
             self.is_recording = True
+            self._models_used_at = time.time()
+        self.reload_unloaded_models()
+        with self._lock:
 
             # Start with the pre-roll buffer to catch the beginning of the speech
             # CRITICAL: Must acquire lock to prevent race with bg_listener_loop
@@ -1058,9 +1098,16 @@ class AudioEngine:
         return hinglish_models.usable(self.preferred_hinglish_key(), config.HINGLISH_MODEL)
 
     def _get_hinglish_model(self) -> Any:
+        self._models_used_at = time.time()
         key = self.hinglish_key()
         if self._hinglish_model is not None and self._hinglish_key == key:
             return self._hinglish_model
+        with self._model_lock:                # a second caller waits for the load in progress
+            if self._hinglish_model is not None and self._hinglish_key == key:
+                return self._hinglish_model
+            return self._load_hinglish_model(key)
+
+    def _load_hinglish_model(self, key: str) -> Any:
         from faster_whisper import WhisperModel
         compute = self._compute_type if self._device == "cuda" else "int8"
         print(f"[Audio] Loading Hinglish model '{key}' ({self._device}, {compute})...")
@@ -1069,6 +1116,49 @@ class AudioEngine:
         self._hinglish_key = key
         print(f"[Audio] Hinglish model '{key}' loaded.")
         return self._hinglish_model
+
+    # ------------------------------------------------------------------
+    #  Free GPU memory when idle
+    # ------------------------------------------------------------------
+    def unload_idle_models(self, force: bool = False) -> bool:
+        """After GPU_IDLE_UNLOAD_MIN minutes without dictation, take the speech
+        models off the GPU (~2 GB for Prime) so games and editors get it back.
+        They come back automatically when you start the next recording."""
+        mins = int(config.GPU_IDLE_UNLOAD_MIN or 0)
+        if self._device != "cuda" or self.is_recording:
+            return False
+        if not force and (mins <= 0 or time.time() - self._models_used_at < mins * 60):
+            return False
+        with self._model_lock:
+            names = [n for n, m in (("hinglish", self._hinglish_model), ("whisper", self._whisper_model),
+                                    ("zero-stt", self._zero_stt_model)) if m is not None]
+            if not names:
+                return False
+            self._hinglish_model = self._whisper_model = self._zero_stt_model = None
+            self._hinglish_key = ""
+            self._unloaded = names
+        import gc
+        gc.collect()
+        print(f"[Audio] Idle {mins} min — freed GPU memory ({', '.join(names)} model unloaded)")
+        return True
+
+    def reload_unloaded_models(self) -> None:
+        """Bring back the models freed while idle (called when recording starts,
+        so they load while you speak)."""
+        names, self._unloaded = self._unloaded, []
+        if not names:
+            return
+
+        def work() -> None:
+            t0 = time.time()
+            for n in names:
+                try:
+                    {"hinglish": self._get_hinglish_model, "whisper": self._get_whisper_model,
+                     "zero-stt": self._get_zero_stt_model}[n]()
+                except Exception as e:
+                    print(f"[Audio] reload of {n} failed: {e}")
+            print(f"[Audio] Speech model back on the GPU in {time.time() - t0:.1f}s")
+        threading.Thread(target=work, daemon=True, name="model-reload").start()
 
     def reload_hinglish_model(self) -> None:
         self._hinglish_model = None
@@ -1091,7 +1181,14 @@ class AudioEngine:
         glossary = vocabulary_prompt()
         if glossary:
             kwargs["initial_prompt"] = glossary
-        segs, _ = model.transcribe(audio, **kwargs)
+        if fallback and self._device == "cuda" and len(audio) >= BATCHED_MIN_SECONDS * 16000:
+            from faster_whisper import BatchedInferencePipeline
+            kwargs.pop("condition_on_previous_text", None)     # pieces are decoded independently
+            segs, _ = BatchedInferencePipeline(model).transcribe(audio, batch_size=BATCH_SIZE, **kwargs)
+            self.last_decode = "batched"
+        else:
+            segs, _ = model.transcribe(audio, **kwargs)
+            self.last_decode = "sequential"
         kept = []
         for sg in segs:
             t = sg.text.strip()
@@ -1143,8 +1240,8 @@ class AudioEngine:
         """
         if not text:
             return text
-        for pattern, replacement in _SPOKEN_COMMAND_PATTERNS:
-            text = pattern.sub(replacement, text)
+        from .text_output import apply_spoken_punctuation
+        text = apply_spoken_punctuation(text, hindi=(config.DEFAULT_LANGUAGE or "").lower().startswith("hi"))
         # Tighten spacing around punctuation: " ." -> ".", " ," -> ","
         # (Excludes newlines so "word\nword" stays intact.)
         text = _RE_SPACE_PUNCT.sub(r'\1', text)

@@ -58,3 +58,7 @@ credentials.json
 # PyInstaller temp
 *.toc
 *.pkg
+
+# Runtime state written next to settings.json in dev mode
+.ai-server.pid
+.bolo-show

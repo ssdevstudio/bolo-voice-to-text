@@ -21,11 +21,13 @@ from src.hotkey_monitor import HotkeyMonitor
 from src.tray_icon import TrayIcon
 from src.gui import start_gui
 from src.utils import setup_logging, purge_old_history
-from src import hinglish_models, history, modes
+from src import hinglish_models, history, modes, text_output
 from src.ai_rewrite import REWRITER
 from src.meetings import MeetingRecorder
+from src.i18n import tr
 from src.overlay import RecordingOverlay
 from src.onboarding import maybe_show as maybe_show_onboarding
+from src.focus_guard import is_password_focused
 
 # ─── Structured Logging Setup ───────────────────────────────────────────────
 _logger: Optional[logging.Logger] = None  # Set in __main__ after config is loaded
@@ -182,7 +184,7 @@ class BoloApp:
         self.tray = TrayIcon(self.quit_app, self.set_language)
         self.tray.volume_provider = self.audio_engine
         self.audio_engine.on_mic_changed = lambda name: self._schedule_gui(
-            lambda: self.overlay.show("info", f"Now listening on: {name}", hold_ms=3000))
+            lambda: self.overlay.show("info", tr("Now listening on: {name}").format(name=name), hold_ms=3000))
         self.overlay = RecordingOverlay(self.gui, lambda: self.audio_engine.current_volume,
                                         lambda: self.monitor.hands_free)
         self.overlay.on_state = self.tray.set_status          # tooltip follows the pill
@@ -199,6 +201,10 @@ class BoloApp:
         self._last_dictation: str | None = history.last_text()
         self.meetings = MeetingRecorder(self.audio_engine.transcribe_file)
         self.meetings.on_change = lambda: self._schedule_gui(self.gui.refresh_meetings)
+        # Call apps (Zoom, Teams, Meet…) taking the mic → offer to record the meeting.
+        from src.meeting_detect import MeetingDetector
+        self.detector = MeetingDetector(self._call_started, self._call_ended)
+        self._auto_meeting: str | None = None      # call key whose meeting we started
         self.gui.app = self  # GUI calls back for meetings / AI tests
         self.tray.on_meeting = self.toggle_meeting
         self.tray.meeting_active = lambda: self.meetings.is_recording
@@ -206,6 +212,8 @@ class BoloApp:
         self._annotating = False
         self._annotate_overlay = None
         self._quitting = False
+        self._bt_warned: set[str] = set()
+        self._last_injected: tuple | None = None
         self._pending_hwnd = None
         self._processing_thread: threading.Thread | None = None
 
@@ -217,6 +225,9 @@ class BoloApp:
         elif key == 'hotkey':
             self.monitor.update_key(value)
             self.tray.refresh_tooltip()
+        elif key == 'mouse_button':
+            self.monitor.set_mouse_button(value)
+            self._schedule_gui(self.gui.refresh_hotkey_hint)
         elif key == 'shortcut_mode':
             self.monitor.set_mode(value)
             self._schedule_gui(self.gui.refresh_hotkey_hint)
@@ -305,7 +316,14 @@ class BoloApp:
                 pass
         if self._annotating:
             return
+        if config.BLOCK_PASSWORD_FIELDS and is_password_focused():
+            print("[Guard] Password field has focus — not recording")
+            self.monitor.notify_recording_stopped()
+            self._schedule_gui(lambda: self.overlay.show(
+                "info", "Password field — Bolo doesn't listen here", hold_ms=2200))
+            return
         print(f"Target window: {hwnd}")
+        text_output.set_app_vocabulary(modes.vocabulary_for_window(hwnd))
         print("Recording started...")
         self.audio_engine._preview_lang = self.current_language
         self.audio_engine.start_recording()
@@ -335,8 +353,18 @@ class BoloApp:
         if db is None:
             return ""
         word = "quiet" if db < self.QUIET_MIC_DB else ("good" if db < -6 else "too loud")
+        if getattr(self.audio_engine, "mic_call_quality", False):
+            word = "call quality (Bluetooth)"
         name = (getattr(self.audio_engine, "current_mic", "") or "").strip()
         return f" · mic {word} ({db:.0f} dB{', ' + name if name else ''})"
+
+    def _bluetooth_hint_due(self) -> bool:
+        """Once per mic per session: a Bluetooth headset mic is in call quality."""
+        mic = getattr(self.audio_engine, "current_mic", "")
+        if not getattr(self.audio_engine, "mic_call_quality", False) or mic in self._bt_warned:
+            return False
+        self._bt_warned.add(mic)
+        return True
 
     def _mic_too_quiet(self, force: bool = False) -> bool:
         """True (at most every 10 min, unless force) when the last recording was very quiet."""
@@ -396,7 +424,14 @@ class BoloApp:
     def _process_and_inject(self, hwnd: Optional[int]) -> None:
         try:
             self.monitor.notify_recording_stopped()
-            raw = self.audio_engine.stop_recording(language=self.current_language)
+            text_output.set_app_vocabulary(modes.vocabulary_for_window(hwnd))
+            try:
+                raw = self.audio_engine.stop_recording(language=self.current_language)
+            finally:
+                text_output.set_app_vocabulary(None)   # files/meetings use only the global list
+            if raw and config.VOICE_UNDO and text_output.is_undo_command(raw):
+                self._undo_last_dictation(hwnd)
+                return
             if raw:
                 exe, _title = modes.app_for_window(hwnd)
                 mode = modes.mode_for(exe, _title)
@@ -409,19 +444,33 @@ class BoloApp:
             self._schedule_gui(lambda: self.gui.set_listening_state("idle"))
             if text:
                 print(f"Transcription: {text}  [mode={out.mode} app={out.app} steps={out.steps} ai={out.ai}]")
+                if config.BLOCK_PASSWORD_FIELDS and is_password_focused():
+                    # Focus moved into a password box while we were transcribing.
+                    print("[Guard] Password field has focus — not pasting")
+                    self._last_dictation = text
+                    self._schedule_gui(lambda: self.overlay.show(
+                        "info", "Not pasted into a password field — Ctrl+Alt+V pastes it", hold_ms=3000))
+                    history.add_entry(text, self.audio_engine.last_raw_text or raw, self.current_language,
+                                      app=out.app, mode=out.mode, steps=out.steps)
+                    return
                 self.injector.inject(text, target_hwnd=hwnd)
                 self._last_dictation = text
+                self._last_injected = (text, hwnd, time.time())
                 engine = self.audio_engine.last_engine or config.TRANSCRIPTION_ENGINE
                 info = f"{out.mode} mode · {engine} · AI: {out.ai}{self._mic_note()}"
                 self._schedule_gui(lambda i=info: self.gui.set_last_info(i))
                 n = len(text.split())
-                if self._mic_too_quiet():
+                if self._bluetooth_hint_due():
+                    self._schedule_gui(lambda: self.overlay.show(
+                        "info", "Bluetooth mic = call quality. Wired earphones or the laptop mic "
+                                "are more accurate", hold_ms=5000))
+                elif self._mic_too_quiet():
                     self._schedule_gui(lambda: self.overlay.show(
                         "info", "Mic is very quiet — raise its volume in Windows Sound settings",
                         hold_ms=4000))
                 else:
                     self._schedule_gui(lambda n=n: self.overlay.show(
-                        "done", f"{n} word{'s' if n != 1 else ''}", hold_ms=1200))
+                        "done", tr("1 word") if n == 1 else tr("{n} words").format(n=n), hold_ms=1200))
                 history.add_entry(text, self.audio_engine.last_raw_text or raw, self.current_language,
                                   app=out.app, engine=engine, mode=out.mode, steps=out.steps,
                                   seconds=self.audio_engine.last_audio_seconds)
@@ -441,6 +490,25 @@ class BoloApp:
             self._schedule_gui(lambda: self.tray.set_icon_state(recording=False))
             self._schedule_gui(lambda: self.overlay.show("error", "Couldn't transcribe — see logs",
                                                          hold_ms=3000))
+
+    UNDO_WINDOW_S = 600
+    def _undo_last_dictation(self, hwnd: Optional[int]) -> None:
+        """'Scratch that' / 'ye hata do': take back the last dictation, if it went
+        into this same window in the last 10 minutes."""
+        self._schedule_gui(lambda: self.gui.set_listening_state("idle"))
+        self._schedule_gui(lambda: self.tray.set_icon_state(recording=False))
+        last = getattr(self, "_last_injected", None)
+        if not last or last[1] != hwnd or time.time() - last[2] > self.UNDO_WINDOW_S:
+            print("[Undo] Nothing to remove in this window")
+            self._schedule_gui(lambda: self.overlay.show("info", "Nothing to remove here", hold_ms=1800))
+            return
+        text = last[0]
+        print(f"[Undo] Removing last dictation ({len(text)} chars)")
+        self.injector.remove(text, target_hwnd=hwnd)
+        self._last_injected = None
+        history.remove_last(text)
+        self._schedule_gui(self.gui.refresh_history_if_visible)
+        self._schedule_gui(lambda: self.overlay.show("done", "Removed last dictation", hold_ms=1500))
 
     def cancel_recording(self, target_hwnd: Optional[int] = None) -> None:
         """Toggle-mode Esc: stop recording and discard the audio."""
@@ -541,9 +609,56 @@ class BoloApp:
                 return {"ok": False, "error": f"Meeting recording unavailable: {e}"}
             self._schedule_gui(lambda: self.tray.set_icon_state(recording=True))
             return {"ok": True, "meeting_id": mid}
+        self._auto_meeting = None
         mid = self.meetings.stop()
         self._schedule_gui(lambda: self.tray.set_icon_state(recording=False))
         return {"ok": mid is not None, "meeting_id": mid}
+
+    # ── Meeting detection ─────────────────────────────────────────────────
+    def _call_started(self, key: str, name: str) -> None:
+        """A call app has been using the mic for a few seconds (detector thread)."""
+        if self.meetings.is_recording or self._quitting:
+            return
+        if config.MEETING_DETECT == "auto":
+            self._record_detected(key, name)
+            return
+
+        def ask() -> None:
+            from src.meeting_prompt import MeetingPrompt
+            if getattr(self, "_meeting_prompt", None) is None:
+                self._meeting_prompt = MeetingPrompt(self.gui)
+            self._meeting_prompt.show(name, lambda: threading.Thread(
+                target=self._record_detected, args=(key, name), daemon=True).start(),
+                lambda: self._never_detect(key, name))
+        self._schedule_gui(ask)
+
+    def _record_detected(self, key: str, name: str) -> None:
+        if self.meetings.is_recording:
+            return
+        res = self.api_meeting("start")
+        if res.get("ok"):
+            self._auto_meeting = key
+            self._schedule_gui(lambda: self.overlay.show(
+                "info", tr("Recording the meeting in {name} — it stops when the call ends").format(name=name),
+                hold_ms=4000))
+        else:
+            self._schedule_gui(lambda: self.overlay.show("error", res.get("error", "Couldn't record"), hold_ms=4000))
+
+    def _never_detect(self, key: str, name: str) -> None:
+        apps = list(config.MEETING_IGNORED_APPS)
+        if key not in apps:
+            config.save_setting("MEETING_IGNORED_APPS", apps + [key])
+        print(f"[MeetingDetect] Won't ask again for {name}")
+
+    def _call_ended(self, key: str) -> None:
+        prompt = getattr(self, "_meeting_prompt", None)
+        if prompt is not None:
+            self._schedule_gui(prompt.hide)
+        if self._auto_meeting == key and self.meetings.is_recording:
+            self._auto_meeting = None
+            self.api_meeting("stop")
+            self._schedule_gui(lambda: self.overlay.show("info", "Call ended — transcribing the meeting",
+                                                         hold_ms=3000))
 
     # ── Local API callbacks ────────────────────────────────────────────────
     def api_status(self) -> dict:
@@ -598,7 +713,7 @@ class BoloApp:
             if res:
                 self._schedule_gui(lambda: self.gui.show_update_banner(*res))
                 self.tray.notify(f"{config.APP_NAME} {res[0]} is available",
-                                 "Open Bolo to download the update.")
+                                 "Open Bolo and click the banner to install it.")
         threading.Thread(target=run, daemon=True).start()
 
     def _schedule_gui(self, callback: Callable[[], None]) -> None:
@@ -625,10 +740,12 @@ class BoloApp:
         if config.API_ENABLED:
             self._set_api(True)
         if config.AI_ENABLED and modes.modes_using_ai():
-            threading.Thread(target=REWRITER.warm, daemon=True).start()
-        if config.CHECK_UPDATES:
+            # Only if a server is already up — otherwise it starts on the first rewrite.
+            threading.Thread(target=REWRITER.warm, kwargs={"start": False}, daemon=True).start()
+        if config.CHECK_UPDATES and not config.IS_PACKAGED:   # the Store updates packaged installs
             self.gui.after(5000, self._check_updates)
         self.gui.after(8000, lambda: threading.Thread(target=self.meetings.resume_pending, daemon=True).start())
+        self.detector.start()
         tray_t = threading.Thread(target=self.tray.run, daemon=True)
         tray_t.start()
         self.gui.after(700, self._poll_show_request)
@@ -688,6 +805,15 @@ class BoloApp:
             return
         self._quitting = True
         try:
+            self.detector.stop()
+        except Exception:
+            pass
+        try:
+            from src.ai_server import SERVER
+            SERVER.stop()                       # only a server Bolo itself started
+        except Exception:
+            pass
+        try:
             self.gui.save_geometry()
         except Exception:
             pass
@@ -734,7 +860,30 @@ class BoloApp:
             self._processing_thread.join(timeout=5.0)
             if self._processing_thread.is_alive():
                 print("[Main] Transcription thread still alive after 5s shutdown timeout")
+        if getattr(self, "_restart", False):
+            self._spawn_new_instance()
         sys.exit(0)
+
+    def restart_app(self) -> None:
+        """Quit and start again (theme / language / restored settings)."""
+        self._restart = True
+        threading.Thread(target=self.quit_app, daemon=True).start()
+
+    @staticmethod
+    def _spawn_new_instance() -> None:
+        import subprocess
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable]
+        else:
+            cmd = [sys.executable, os.path.abspath(sys.argv[0])]
+        try:
+            _remove_lock()
+            subprocess.Popen(cmd, cwd=os.path.dirname(cmd[-1]), close_fds=True,
+                             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
+                             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+            print("[Main] Restarting Bolo")
+        except Exception as e:
+            print(f"[Main] Restart failed: {e}")
 
     def show_window(self) -> None:
         self.gui.show_window()
@@ -886,6 +1035,11 @@ Examples:
         sys.exit(0)
     _kill_existing_instances()  # Purana (hung) band karo
     _write_lock()               # Apna PID likho
+    try:
+        from src.ai_server import SERVER
+        SERVER.cleanup_orphan()             # AI server left running by a crashed session
+    except Exception:
+        pass
     # Trim history entries older than 7 days (function existed but was never
     # wired in at startup — history.json grew unbounded despite MAX_HISTORY
     # only capping per-session appends).
@@ -893,6 +1047,18 @@ Examples:
         purge_old_history(config.HISTORY_RETENTION_DAYS)
     except Exception as e:
         _logger.warning(f"History purge skipped: {e}")
+
+    def _reencrypt() -> None:
+        # History/meetings saved before encryption existed (or with it switched
+        # off) are rewritten in the current format.
+        try:
+            from src import history as _h
+            n = _h.reencrypt()
+            if n:
+                print(f"[Privacy] {'Encrypted' if config.ENCRYPT_HISTORY else 'Decrypted'} {n} file(s)")
+        except Exception as e:
+            print(f"[Privacy] re-encrypt skipped: {e}")
+    threading.Thread(target=_reencrypt, daemon=True, name="reencrypt").start()
     # Keep "Run on Startup" pointing at this copy (it may have moved, e.g. from
     # a portable folder into the installed location).
     if getattr(sys, "frozen", False) and config.RUN_ON_STARTUP:

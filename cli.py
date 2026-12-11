@@ -6,6 +6,7 @@
   bolo-cli transcribe FILE [--language hi-IN]   (WAV/MP3/M4A/MP4/OGG/WebM/FLAC…)
   bolo-cli history [WORDS…] [--limit 20]
   bolo-cli meetings list | show ID | search WORDS… | start | stop
+  bolo-cli meetings export ID [FILE] [--format md|txt|srt|json]
   bolo-cli mcp                                  (MCP server over stdio)
 
 Commands that need Bolo talk to the running app through its local API and
@@ -117,8 +118,10 @@ def main(argv: list[str] | None = None) -> int:
     h.add_argument("words", nargs="*")
     h.add_argument("--limit", type=int, default=20)
     m = sub.add_parser("meetings")
-    m.add_argument("action", choices=["list", "show", "search", "start", "stop"])
+    m.add_argument("action", choices=["list", "show", "search", "export", "start", "stop"])
     m.add_argument("rest", nargs="*")
+    m.add_argument("--format", "-f", choices=list(meeting_store.EXPORT_FORMATS), default=None,
+                   help="export format (default: from FILE's extension, else md)")
     sub.add_parser("mcp")
     a = ap.parse_args(argv)
 
@@ -143,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         items = list(reversed(history.search(" ".join(a.words))))[: a.limit]
         if a.json:
             _out(items, True)
+            return 0
         for e in items:
             print(f"{e.get('time', '')}  [{e.get('app', '') or '-'}]  {e.get('text', '')}")
     elif a.cmd == "meetings":
@@ -150,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
             rows = [meeting_store.summary_row(x) for x in meeting_store.list_meetings()]
             if a.json:
                 _out(rows, True)
+            if not rows and not a.json:
+                print("No meetings yet. Record one in Bolo → Meetings, or: bolo-cli meetings start")
             for r in rows:
                 print(f"{r['meeting_id']}  {r['status']:<12} {int(r['duration_seconds'] or 0):>5}s  {r['title']}")
         elif a.action == "show":
@@ -159,6 +165,17 @@ def main(argv: list[str] | None = None) -> int:
             if not mt:
                 raise SystemExit(f"bolo: no meeting {a.rest[0]}")
             _out(mt if a.json else meeting_store.to_markdown(mt), a.json)
+        elif a.action == "export":
+            if not a.rest:
+                raise SystemExit("bolo: meetings export ID [FILE] [--format md|txt|srt|json]")
+            mt = meeting_store.load(a.rest[0])
+            if not mt:
+                raise SystemExit(f"bolo: no meeting {a.rest[0]}")
+            if len(a.rest) < 2:                      # no file: print to stdout
+                sys.stdout.write(meeting_store.export_text(mt, a.format or "md"))
+            else:
+                path = meeting_store.export(a.rest[0], os.path.abspath(a.rest[1]), a.format)
+                print(f"Saved {path}")
         elif a.action == "search":
             for r in meeting_store.search(" ".join(a.rest)):
                 print(f"{r['meeting_id']}  {r['speaker']:<5} {r['score']:>6}  {r['snippet'][:120]}")

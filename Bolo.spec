@@ -36,7 +36,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('src/icon.ico', 'src'), ('src/hinglish_data.json', 'src')] + _extra_datas,
+    datas=[('src/icon.ico', 'src'), ('src/hinglish_data.json', 'src'), ('src/i18n_hi.json', 'src')] + _extra_datas,
     hiddenimports=[
         'faster_whisper',
         'ctranslate2',
@@ -126,10 +126,15 @@ coll = COLLECT(
 # ── bolo-cli.exe: small console exe (standard library only) ───────────────
 # transcribe/status/dictation talk to the running Bolo through its local API;
 # `bolo-cli mcp` and `meetings list/show/search` read local files directly.
+# History/meetings are DPAPI-encrypted (ctypes), and conda's _ctypes.pyd needs
+# libffi, which PyInstaller doesn't pick up for this small onefile exe by itself.
+import sys as _sys
+_ffi = [(p, '.') for p in (os.path.join(_sys.base_prefix, 'Library', 'bin', n)
+                           for n in ('ffi.dll', 'ffi-8.dll', 'ffi-7.dll')) if os.path.exists(p)]
 cli_a = Analysis(
     ['cli.py'],
     pathex=[],
-    binaries=[],
+    binaries=_ffi,
     datas=[],
     hiddenimports=['src.mcp_server', 'src.history'],
     hookspath=[],

@@ -6,6 +6,7 @@ import pystray
 from PIL import Image, ImageDraw
 
 from . import config
+from .i18n import tr
 
 # Tray icon colour per state; the tooltip says the same in words.
 _STATE_COLORS = {
@@ -74,7 +75,7 @@ class TrayIcon:
     # ── Tooltip ───────────────────────────────────────────────────────────
     def tooltip(self, state: Optional[str] = None) -> str:
         state = state or self._state
-        lines = [f"{config.APP_NAME} — {_STATE_TEXT.get(state, 'Ready')}"]
+        lines = [f"{config.APP_NAME} — {tr(_STATE_TEXT.get(state, 'Ready'))}"]
         if state == "idle":
             key = (config.ACTIVATION_KEY or "").upper()
             how = "Tap" if config.SHORTCUT_MODE == "toggle" else "Hold"
@@ -118,19 +119,19 @@ class TrayIcon:
             ))
 
         return pystray.Menu(
-            pystray.MenuItem(lambda item: f"{config.APP_NAME} {config.VERSION} — {_STATE_TEXT.get(self._state, 'Ready')}",
+            pystray.MenuItem(lambda item: f"{config.APP_NAME} {config.VERSION} — {tr(_STATE_TEXT.get(self._state, 'Ready'))}",
                              None, enabled=False),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Open Bolo", self._on_dashboard_clicked, default=True),
-            pystray.MenuItem("Settings", self._on_settings_clicked),
+            pystray.MenuItem(tr("Open Bolo"), self._on_dashboard_clicked, default=True),
+            pystray.MenuItem(tr("Settings"), self._on_settings_clicked),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Language", pystray.Menu(*lang_menu)),
+            pystray.MenuItem(tr("Language"), pystray.Menu(*lang_menu)),
             pystray.MenuItem(
-                lambda item: "Stop meeting recording" if self.meeting_active() else "Record a meeting",
+                lambda item: tr("Stop meeting recording" if self.meeting_active() else "Record a meeting"),
                 self._on_meeting_clicked),
-            pystray.MenuItem("Reconnect microphone", self._on_reconnect_clicked),
+            pystray.MenuItem(tr("Reconnect microphone"), self._on_reconnect_clicked),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Quit Bolo", self._on_exit_clicked),
+            pystray.MenuItem(tr("Quit Bolo"), self._on_exit_clicked),
         )
 
     def _on_dashboard_clicked(self, icon: Any, item: Any) -> None:

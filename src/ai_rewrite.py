@@ -22,6 +22,7 @@ import urllib.request
 from dataclasses import dataclass
 
 from . import config
+from .ai_server import SERVER
 
 LMSTUDIO_URL = "http://127.0.0.1:1234"
 OLLAMA_URL = "http://127.0.0.1:11434"
@@ -33,6 +34,8 @@ BASE_PROMPT = (
     "NEVER translate: keep the exact language and script the speaker used "
     "(English stays English, Hindi stays Hindi, Hinglish stays Hinglish in Roman letters). "
     "Keep names, numbers, emails and links exactly as written. "
+    "Never change the meaning: keep every fact, time, day and person as said "
+    "(kal, aaj, parso, baje stay as spoken) and do not add or drop information. "
     "If the text is already fine, return it unchanged."
 )
 
@@ -102,6 +105,20 @@ def language_rule(language: str | None) -> str:
 
 # When the model spills onto the CPU, wait at least this long before giving up.
 SLOW_MODEL_TIMEOUT = 30.0
+# Model not in memory yet (server just started / unloaded after idle): loading a
+# 4-9B model from disk takes 5-20 s on top of the rewrite itself.
+COLD_MODEL_TIMEOUT = 45.0
+
+
+def is_loaded(ep: "Endpoint", model: str, timeout: float = 1.0) -> bool | None:
+    """Ollama: is the model in memory right now? (None = can't tell.)"""
+    if ep.kind != "ollama":
+        return None
+    try:
+        return any(model in (m.get("name"), m.get("model"))
+                   for m in _get_json(ep.url + "/api/ps", timeout).get("models", []))
+    except Exception:
+        return None
 
 
 def _post_json(url: str, body: dict, timeout: float) -> dict:
@@ -168,6 +185,14 @@ def chat(ep: Endpoint, model: str, system: str, user: str, timeout: float,
     if is_cloud_model(model) or not is_local_url(ep.url):
         raise ValueError("cloud model or remote endpoint refused")
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    SERVER.touch()
+    try:
+        return _chat(ep, model, msgs, timeout, max_tokens)
+    finally:
+        SERVER.touch()
+
+
+def _chat(ep: Endpoint, model: str, msgs: list, timeout: float, max_tokens: int) -> str:
     if ep.kind == "ollama":
         data = _post_json(ep.url + "/api/chat", {
             "model": model, "messages": msgs, "stream": False, "think": False,
@@ -192,18 +217,22 @@ class Rewriter:
         self._model: str | None = None
         self.last_status = "Not checked yet"
         self.last_outcome = ""
+        SERVER.on_stopped = self.reset
 
     def reset(self) -> None:
         with self._lock:
             self._ep, self._model = None, None
 
-    def resolve(self, timeout: float = 1.5) -> tuple[Endpoint, str] | None:
+    def resolve(self, timeout: float = 1.5, start: bool = True) -> tuple[Endpoint, str] | None:
         with self._lock:
             if self._ep and self._model:
                 return self._ep, self._model
         ep = detect_endpoint(timeout)
+        if not ep and start and SERVER.ensure():  # start Ollama / LM Studio in the background
+            ep = detect_endpoint(timeout)
         if not ep:
-            self.last_status = "No local AI server found (start LM Studio's server or Ollama)"
+            self.last_status = (SERVER.status if config.AI_AUTO_START and SERVER.status
+                                else "No local AI server running — " + SERVER.describe())
             return None
         models = list_models(ep) or []
         model = pick_model(ep, models)
@@ -215,9 +244,10 @@ class Rewriter:
         self.last_status = f"{model} via {ep.label}"
         return ep, model
 
-    def warm(self) -> None:
-        """Load the model into memory so the first rewrite isn't a 40 s cold start."""
-        r = self.resolve()
+    def warm(self, start: bool = True) -> None:
+        """Load the model into memory so the first rewrite isn't a 40 s cold start.
+        start=False only warms a server that's already running (Bolo's launch)."""
+        r = self.resolve(start=start)
         if r:
             try:
                 chat(r[0], r[1], "Reply with OK.", "OK", timeout=180, max_tokens=4)
@@ -255,6 +285,8 @@ class Rewriter:
             system += "\n\n" + rule
         limit = timeout or float(config.AI_TIMEOUT)
         if timeout is None:
+            if is_loaded(ep, model) is False:
+                limit = max(limit, COLD_MODEL_TIMEOUT)
             share = self._note_placement(ep, model)
             if share is not None and share < 0.9:
                 limit = max(limit, SLOW_MODEL_TIMEOUT)
