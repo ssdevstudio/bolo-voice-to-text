@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+
+PackageIdentifier: SSDevStudio.Bolo
+PackageVersion: 1.3.0
+PackageLocale: en-US
+Publisher: Bolo Contributors
+PublisherUrl: https://github.com/ssdevstudio
+PublisherSupportUrl: https://github.com/ssdevstudio/bolo-voice-to-text/issues
+PackageName: Bolo
+PackageUrl: https://github.com/ssdevstudio/bolo-voice-to-text
+License: MIT
+LicenseUrl: https://github.com/ssdevstudio/bolo-voice-to-text/blob/main/LICENSE
+Copyright: Copyright (c) 2025 Bolo Contributors
+ShortDescription: Offline voice typing for Windows — Hinglish, English and 10 Indian languages.
+Description: |-
+  Hold a key, speak, and Bolo types into any app. Speech recognition runs on your PC
+  (Whisper and Hinglish-tuned models), with optional local AI cleanup through Ollama or
+  LM Studio, meeting transcripts, per-app output modes and a command-line tool.
+Moniker: bolo
+Tags:
+- dictation
+- hindi
+- hinglish
+- speech-to-text
+- voice-typing
+- whisper
+ReleaseNotesUrl: https://github.com/ssdevstudio/bolo-voice-to-text/releases/tag/v1.3.0
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0
