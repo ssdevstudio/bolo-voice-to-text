@@ -25,6 +25,7 @@ from collections.abc import Callable
 from typing import Any
 
 from . import config
+from .i18n import tr
 
 PILL = "#16161b"
 TEXT = "#f4f4f6"
@@ -85,7 +86,7 @@ class RecordingOverlay:
         if recording and self.state not in ("listening", "locked"):
             self._t0 = time.monotonic()
             self._levels.extend([0.0] * BARS)
-        self.state, self.text = state, text
+        self.state, self.text = state, tr(text)
         if self._hide_job:
             self.win.after_cancel(self._hide_job)
             self._hide_job = None
@@ -182,6 +183,7 @@ class RecordingOverlay:
         if state == "listening" and self._hands_free():
             state = self.state = "locked"
         color, title, meter, spinner = _STATES[state]
+        title = tr(title)
         self._tick += 1
         c = self.cv
         c.delete("all")

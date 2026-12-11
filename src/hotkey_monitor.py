@@ -70,8 +70,26 @@ class HotkeyMonitor:
 
     def start(self) -> None:
         self._hook_id = keyboard.hook(self._on_event)
+        self.set_mouse_button(config.MOUSE_BUTTON)
         self.set_paste_last_enabled(config.PASTE_LAST_ENABLED)
         self.set_annotate_enabled(config.ANNOTATE_ENABLED)
+
+    # ── Mouse side button (same behaviour as the activation key) ─────────
+    def set_mouse_button(self, button: str) -> None:
+        if getattr(self, "_mouse", None) is None:
+            from .mouse_hook import MouseButtonHook
+            self._mouse = MouseButtonHook(self.mouse_button)
+        self._mouse.set_button(button)
+
+    def mouse_button(self, pressed: bool) -> None:
+        """Press/release of the chosen mouse side button."""
+        from types import SimpleNamespace
+        ev = SimpleNamespace(event_type=keyboard.KEY_DOWN if pressed else keyboard.KEY_UP,
+                             name=self.activation_key)
+        with self._lock:
+            fire = self._on_toggle_event(ev) if self.mode == "toggle" else self._on_hold_event(ev)
+        if fire and fire[0]:
+            fire[0](fire[1])
 
     # ── Configuration ────────────────────────────────────────────────────
     def update_key(self, new_key: str) -> bool:
@@ -335,5 +353,7 @@ class HotkeyMonitor:
             pass
         with self._lock:
             self._set_escape_block(False)
+        if getattr(self, "_mouse", None) is not None:
+            self._mouse.stop()
         self.set_paste_last_enabled(False)
         self.set_annotate_enabled(False)

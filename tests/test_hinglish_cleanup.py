@@ -138,7 +138,7 @@ def main():
         ("'comma' -> ','",         "hello comma how are you",           ", how are you"),
         ("'full stop' -> '.'",     "this is a sentence full stop",      "This is a sentence."),
         ("'question mark' -> '?'", "kya tum aaoge question mark",       "Kya tum aaoge?"),
-        ("'new line' -> newline",  "line one new line line two",        "Line one\nline two"),
+        ("'new line' -> newline",  "line one new line line two",        "Line one\nLine two"),
         ("'period' -> '.'",        "end of sentence period",            "End of sentence."),
         ("'exclamation mark'",     "wow exclamation mark",              "Wow!"),
         ("Hindi 'purna viram'",    "mera naam ram hai purna viram",     "Mera naam ram hai."),

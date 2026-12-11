@@ -8,12 +8,15 @@ A mode is a section in ``modes.ini`` (user data dir)::
     dedupe = yes
     ai = yes
     ai_prompt = Make this a short, polite email. Keep my language.
+    vocabulary = Priya Raghavan, Q3 roadmap
     script =
 
 ``[Default]`` runs when no other mode matches the app in front. ``apps``
 matches the foreground program's exe name (``chrome.exe``) or, with the
 ``title:`` prefix, text in its window title (useful for websites:
-``title:Gmail``, ``title:WhatsApp``).
+``title:Gmail``, ``title:WhatsApp``). ``vocabulary`` lists names and terms
+used only in that mode's apps (on top of the global vocabulary): they go to
+the speech model's glossary, fix casing, and are given to the AI rewrite.
 
 Steps run in Hex's order:
   1. text replacements + vocabulary casing (always, see text_output)
@@ -39,6 +42,7 @@ DEFAULT_MODES_TEXT = """\
 # apps   = exe names and/or title:<text in window title>, comma separated
 # fillers/dedupe/ai = yes or no
 # ai_prompt = what the local AI should do (needs Settings > AI rewrite ON)
+# vocabulary = names/terms for these apps only, comma separated (e.g. useEffect, kubectl)
 # script = optional command: gets the text on stdin, prints the new text
 
 [Default]
@@ -82,6 +86,7 @@ class Mode:
     ai: bool = False
     ai_prompt: str = ""
     script: str = ""
+    vocabulary: list[str] = field(default_factory=list)
 
     def matches(self, exe: str, title: str) -> bool:
         exe, title = exe.lower(), title.lower()
@@ -127,6 +132,7 @@ def parse_modes(text: str) -> list[Mode]:
             ai=s.getboolean("ai", False),
             ai_prompt=s.get("ai_prompt", "").strip(),
             script=s.get("script", "").strip(),
+            vocabulary=[t.strip() for t in s.get("vocabulary", "").split(",") if t.strip()],
         ))
     if not any(m.name.lower() == "default" for m in modes):
         modes.insert(0, Mode("Default"))
@@ -235,7 +241,13 @@ def process(text: str, hwnd: int | None = None, ai_enabled: bool | None = None) 
     if not out:
         return OutputResult(out, mode.name, steps, exe)
 
-    new = text_output.apply_user_output(out)
+    if config.SPOKEN_COMMANDS:                 # engines that skip post-processing (Google Hinglish)
+        new = text_output.apply_spoken_punctuation(
+            out, hindi=(config.DEFAULT_LANGUAGE or "").lower().startswith("hi"))
+        if new != out:
+            steps.append("punctuation")
+        out = new
+    new = text_output.apply_user_output(out, extra_vocabulary=mode.vocabulary)
     if new != out:
         steps.append("replacements")
     out = new
@@ -261,12 +273,22 @@ def process(text: str, hwnd: int | None = None, ai_enabled: bool | None = None) 
         ai = "off (AI Rewrite switch)"
     else:
         from .ai_rewrite import REWRITER
-        new = REWRITER.rewrite(out, mode.ai_prompt, text_output.load_vocabulary())
+        new = REWRITER.rewrite(out, mode.ai_prompt,
+                               text_output._clean_terms(mode.vocabulary + text_output.load_vocabulary()))
         ai = REWRITER.last_outcome or "used"
         if new != out:
             steps.append("ai")
         out = new
     return OutputResult(out, mode.name, steps, exe, ai)
+
+
+def vocabulary_for_window(hwnd: int | None) -> list[str]:
+    """The per-app vocabulary of the mode that owns ``hwnd`` ([] if none)."""
+    try:
+        exe, title = app_for_window(hwnd)
+        return list(mode_for(exe, title).vocabulary)
+    except Exception:
+        return []
 
 
 def modes_using_ai() -> list[str]:

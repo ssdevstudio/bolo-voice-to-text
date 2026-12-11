@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Template for build_msix.ps1: @IDENTITY_NAME@, @PUBLISHER@, @PUBLISHER_DISPLAY@ and @VERSION@
+     are filled in at build time. For the Store, take Identity Name / Publisher / Publisher
+     display name from Partner Center → your app → Product identity. -->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 uap5 uap10 desktop rescap">
+
+  <Identity Name="@IDENTITY_NAME@" Publisher="@PUBLISHER@" Version="@VERSION@" ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Bolo</DisplayName>
+    <PublisherDisplayName>@PUBLISHER_DISPLAY@</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <Description>Offline voice typing for Windows: Hinglish, English and 10 Indian languages.</Description>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <!-- The app people open from Start. -->
+    <Application Id="Bolo" Executable="Bolo\Bolo.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Bolo" Description="Voice typing for Windows"
+        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+      </uap:VisualElements>
+    </Application>
+
+    <!-- Start with Windows, straight to the tray. Off until the user turns it on in
+         Settings → Apps → Startup (mirrors Bolo's default). -->
+    <Application Id="BoloTray" Executable="Bolo\Bolo.exe" EntryPoint="Windows.FullTrustApplication"
+      uap10:Parameters="--minimized">
+      <uap:VisualElements DisplayName="Bolo (start with Windows)" Description="Bolo in the system tray"
+        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png" AppListEntry="none" />
+      <Extensions>
+        <uap5:Extension Category="windows.startupTask">
+          <uap5:StartupTask TaskId="BoloStartup" Enabled="false" DisplayName="Bolo" />
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+
+    <!-- bolo-cli on PATH through an app execution alias. -->
+    <Application Id="BoloCli" Executable="bolo-cli.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Bolo CLI" Description="Bolo command-line tool"
+        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png" AppListEntry="none" />
+      <Extensions>
+        <uap3:Extension Category="windows.appExecutionAlias" EntryPoint="Windows.FullTrustApplication">
+          <uap3:AppExecutionAlias>
+            <desktop:ExecutionAlias Alias="bolo-cli.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <rescap:Capability Name="runFullTrust" />
+    <DeviceCapability Name="microphone" />
+  </Capabilities>
+</Package>

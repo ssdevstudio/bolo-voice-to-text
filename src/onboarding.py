@@ -75,7 +75,7 @@ class OnboardingWizard(ctk.CTkToplevel):
 
         self._next_btn = ctk.CTkButton(
             nav, text="Next  >", width=110, height=34,
-            fg_color=ACC, hover_color="#CC2626", text_color="white",
+            fg_color=ACC, hover_color=config.ACCENT_HOVER, text_color="white",
             corner_radius=8, font=_f(12, "bold"),
             command=self._on_next,
         )
@@ -247,7 +247,7 @@ class OnboardingWizard(ctk.CTkToplevel):
         opts = list(config.SUPPORTED_LANGUAGES.keys())
         menu = ctk.CTkOptionMenu(
             f, values=opts, variable=self._lang_var,
-            fg_color=CRD, button_color=ACC, button_hover_color="#CC2626",
+            fg_color=CRD, button_color=ACC, button_hover_color=config.ACCENT_HOVER,
             dropdown_fg_color=SB, dropdown_text_color=TXT,
             text_color=TXT, corner_radius=8, font=_f(13),
             dropdown_font=_f(12), width=280, height=38,

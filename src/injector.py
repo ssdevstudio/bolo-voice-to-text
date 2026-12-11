@@ -126,7 +126,7 @@ class TextInjector:
 
         # 2. Strategy Selection
         # If text is very short (<15 chars), typing is safer and less intrusive
-        use_paste = len(text) > 15 or "\n" in text or any(ord(c) > 127 for c in text)
+        use_paste = TextInjector.uses_paste(text)
 
         try:
             import keyboard
@@ -160,6 +160,30 @@ class TextInjector:
                 keyboard.write(text, delay=0.02)
             except Exception:
                 pass
+
+    @staticmethod
+    def uses_paste(text: str) -> bool:
+        return len(text) > 15 or "\n" in text or any(ord(c) > 127 for c in text)
+
+    @staticmethod
+    def remove(text: str, target_hwnd: Optional[int] = None) -> None:
+        """Take back the last inserted dictation ("scratch that"): one Ctrl+Z
+        undoes a paste; typed text is removed with the same number of Backspaces."""
+        if not text:
+            return
+        time.sleep(0.12)
+        if target_hwnd:
+            TextInjector._restore_focus(target_hwnd)
+        try:
+            import keyboard
+            if TextInjector.uses_paste(text):
+                keyboard.press_and_release("ctrl+z")
+            else:
+                for _ in range(len(text)):
+                    keyboard.press_and_release("backspace")
+                    time.sleep(0.005)
+        except Exception as e:
+            print(f"[Injector] remove failed: {e}")
 
     @staticmethod
     def play_beep(frequency: int, duration: int) -> None:

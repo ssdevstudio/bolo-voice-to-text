@@ -30,13 +30,13 @@ def add_entry(final: str, raw: str, lang: str, app: str = "", engine: str = "",
         entry["seconds"] = round(seconds, 1)
     path = config._get_history_path()
     with config._lock_for(path):
-        hist = config.atomic_json_read(path, default=[])
+        hist = config.secure_json_read(path, default=[])
         if not isinstance(hist, list):
             hist = []
         hist.append(entry)
         if len(hist) > config.MAX_HISTORY:
             hist = hist[-config.MAX_HISTORY:]
-        config.atomic_json_write(path, hist)
+        config.secure_json_write(path, hist)
     if app != "annotate":
         _bump_stats(final, seconds)
 
@@ -117,8 +117,53 @@ def stats() -> dict[str, Any]:
     }
 
 
+def update_text(when: str, old_text: str, new_text: str) -> bool:
+    """Replace the text of one entry (matched by time + text) after the user fixed it."""
+    path = config._get_history_path()
+    with config._lock_for(path):
+        hist = config.secure_json_read(path, default=[])
+        if not isinstance(hist, list):
+            return False
+        for e in reversed(hist):
+            if isinstance(e, dict) and e.get("time") == when and e.get("text") == old_text:
+                e.setdefault("raw", old_text)
+                e["text"] = new_text
+                e["edited"] = True
+                return config.secure_json_write(path, hist)
+    return False
+
+
+def remove_last(text: str) -> bool:
+    """Drop the newest entry if it is ``text`` (the user said "scratch that")."""
+    path = config._get_history_path()
+    with config._lock_for(path):
+        hist = config.secure_json_read(path, default=[])
+        if isinstance(hist, list) and hist and isinstance(hist[-1], dict) and hist[-1].get("text") == text:
+            hist.pop()
+            return config.secure_json_write(path, hist)
+    return False
+
+
+def reencrypt() -> int:
+    """Rewrite history (and meetings) in the current ENCRYPT_HISTORY format.
+    Called at startup and when the setting changes; returns files rewritten."""
+    n = 0
+    path = config._get_history_path()
+    import os
+    if os.path.exists(path):
+        with config._lock_for(path):
+            raw = config.atomic_json_read(path, default=None)
+            if raw is not None and config.is_encrypted(raw) != config.encryption_on():
+                data = config.secure_json_read(path, default=None)
+                if data is not None and config.secure_json_write(path, data):
+                    n += 1
+    from . import meeting_store
+    n += meeting_store.reencrypt_all()
+    return n
+
+
 def load() -> list[dict[str, Any]]:
-    h = config.atomic_json_read(config._get_history_path(), default=[])
+    h = config.secure_json_read(config._get_history_path(), default=[])
     return [e for e in h if isinstance(e, dict)] if isinstance(h, list) else []
 
 
@@ -140,7 +185,7 @@ def last_text() -> str | None:
 def purge(days: int) -> int:
     path = config._get_history_path()
     with config._lock_for(path):
-        hist = config.atomic_json_read(path, default=[])
+        hist = config.secure_json_read(path, default=[])
         if not isinstance(hist, list) or not hist:
             return 0
         cutoff = datetime.now() - timedelta(days=days)
@@ -152,5 +197,5 @@ def purge(days: int) -> int:
             except (ValueError, AttributeError):
                 kept.append(e)
         if len(kept) != len(hist):
-            config.atomic_json_write(path, kept)
+            config.secure_json_write(path, kept)
         return len(hist) - len(kept)

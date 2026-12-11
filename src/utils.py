@@ -132,6 +132,11 @@ def get_startup_key() -> Optional[Any]:
 def set_run_on_startup(app_name: str, enable: bool = True) -> bool:
     if sys.platform != "win32":
         return False
+    from . import config
+    if config.IS_PACKAGED:
+        # Store build: Windows owns this through the manifest StartupTask
+        # (Settings → Apps → Startup). Never write the Run key from a package.
+        return True
     import winreg
     key = get_startup_key()
     if not key:
@@ -176,25 +181,7 @@ def is_run_on_startup(app_name: str) -> bool:
 
 def purge_old_history(days: int = 7) -> None:
     """Deletes history entries older than `days` days. Called at startup."""
-    from datetime import datetime, timedelta
-
-    from . import config
-
-    history_path = config._get_history_path()
-    history = config.atomic_json_read(history_path, default=[])
-    if not isinstance(history, list) or not history:
-        return
-
-    cutoff = datetime.now() - timedelta(days=days)
-    kept = []
-    for entry in history:
-        ts = entry.get("time", "")
-        try:
-            if datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") > cutoff:
-                kept.append(entry)
-        except ValueError:
-            kept.append(entry)  # Keep malformed timestamps rather than discard
-
-    if len(kept) != len(history):
-        config.atomic_json_write(history_path, kept)
-        print(f"[History] Purged {len(history) - len(kept)} entries older than {days} days.")
+    from . import history
+    n = history.purge(days)
+    if n:
+        print(f"[History] Purged {n} entries older than {days} days.")
